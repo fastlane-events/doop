@@ -13,8 +13,8 @@
  * A running server keeps the guidelines it loaded at boot: restart it to
  * pick the change up. There is no cross-process signal to reuse.
  *
- * Usage (in the server container: npx tsx scripts/set-guideline.ts …):
- *   bun x tsx --env-file-if-exists=.env scripts/set-guideline.ts \
+ * Usage (in the server container: node scripts/set-guideline.ts …):
+ *   node --env-file-if-exists=.env scripts/set-guideline.ts \
  *     --scope instance|workspace [--workspace <id>] --name <slug> \
  *     [--kind style|instructions] [--title <title>] (--file <path> | --delete)
  */

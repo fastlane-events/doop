@@ -79,7 +79,7 @@ Empty markdown deletes. `GET …/guidelines` lists (workspace members; instance 
 
 **Operator CLI** (`scripts/set-guideline.ts`, also in the server image): seeds a workspace or
 instance doc from a file kept in git —
-`npx tsx scripts/set-guideline.ts --scope instance|workspace [--workspace <id>] --name <slug> [--kind style|instructions] [--title <t>] (--file <path> | --delete)`.
+`node scripts/set-guideline.ts --scope instance|workspace [--workspace <id>] --name <slug> [--kind style|instructions] [--title <t>] (--file <path> | --delete)`.
 It writes through `actions.setScopedGuideline` (same validation and no-shadowing rule; versions
 saved by "cli") against `DATABASE_URL`, or the local PGlite (stop the server first: one process at
 a time), and waits for its writes (`persist.drain`). There is no cross-process signal, so a

@@ -32,7 +32,8 @@ afterAll(() => server?.stop())
 function cli(...args: string[]): Promise<{ code: number; out: string }> {
   return new Promise((resolve) => {
     execFile(
-      path.join(ROOT, 'node_modules', '.bin', 'tsx'),
+      /* Node runs the TypeScript itself (type stripping), as in the container */
+      process.execPath,
       [path.join(ROOT, 'scripts', 'set-guideline.ts'), ...args],
       {
         cwd: server.dataDir,
