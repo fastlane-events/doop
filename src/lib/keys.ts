@@ -39,6 +39,14 @@ export function isTypingTarget(target: EventTarget | null): target is HTMLElemen
   return target instanceof HTMLElement && (target.matches('input, textarea, select') || target.isContentEditable)
 }
 
+/** Focus is in an open menu (a context or dropdown menu). As in Figma, the
+ *  canvas's shortcuts rest while one is open: a letter is the menu's
+ *  typeahead, moving to the item that starts with it, ↩, Tab, Esc and the
+ *  arrows walk and close it, and ⌘ chords and the clipboard do nothing. */
+export function isMenuTarget(target: EventTarget | null): boolean {
+  return target instanceof Element && target.closest('[role="menu"]') !== null
+}
+
 /** ⌘. (Ctrl+. elsewhere): Figma's "hide UI" — only the bare chord, so
  *  ⌘⇧. and ⌥-variants stay free for the browser and the OS. */
 export function isHideUiShortcut(e: Pick<KeyboardEvent, 'key' | 'metaKey' | 'ctrlKey' | 'altKey' | 'shiftKey'>) {
@@ -70,6 +78,15 @@ export function isPresentShortcut(e: Pick<KeyboardEvent, 'key' | 'metaKey' | 'ct
   return e.key === 'Enter' && (e.metaKey || e.ctrlKey) && e.altKey && !e.shiftKey
 }
 
+/** ⌘⌥↩ (Ctrl+Alt+Enter elsewhere) runs the open automation: the canvas's
+ *  Present chord, since both start what is on screen. ⌘R stays the
+ *  browser's reload. */
+export const RUN_SHORTCUT_HINT = PRESENT_SHORTCUT_HINT
+export const isRunShortcut = isPresentShortcut
+
+/** The hint for ⌘S / Ctrl+S, as a tooltip shows it. */
+export const SAVE_SHORTCUT_HINT = `${MOD_KEY}S`
+
 /** A key landing on a control — a button, link, menu, tab, tree — belongs to
  *  that control: ↩ presses it, Tab leaves it. The canvas's traversal keys
  *  act only when nothing like that has the keyboard. */
@@ -81,11 +98,18 @@ export function isControlTarget(target: EventTarget | null): boolean {
   )
 }
 
+/** The event's key, lowercased; '' when it carries none. Chrome's autofill and
+ *  password managers dispatch `keydown` / `keyup` events with no `key` at all,
+ *  despite the DOM type saying it is always a string. */
+export function pressedKey(e: { key?: string }): string {
+  return (e.key ?? '').toLowerCase()
+}
+
 type Chord = Pick<KeyboardEvent, 'key' | 'code' | 'metaKey' | 'ctrlKey' | 'altKey' | 'shiftKey'>
 
 /** ⌘A (Ctrl+A elsewhere): Figma's select all. */
 export function isSelectAllShortcut(e: Chord) {
-  return e.key.toLowerCase() === 'a' && (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey
+  return pressedKey(e) === 'a' && (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey
 }
 
 export type ReorderMove = 'forward' | 'backward' | 'front' | 'back'
@@ -100,4 +124,51 @@ export function reorderShortcut(e: Chord): ReorderMove | null {
   if (!right && !left) return null
   if (e.altKey) return right ? 'front' : 'back'
   return right ? 'forward' : 'backward'
+}
+
+/** Ctrl held, on every platform (⌃ on a Mac, as in Figma) — mid-drag, the
+ *  move snaps to nothing. Read while the drag runs, never at press: ⌃-click
+ *  is the context menu on a Mac and the link chord elsewhere. ⌥ means
+ *  duplicate on a move now, so the bypass that was its is Ctrl's. */
+export function snapBypassHeld(e: Pick<MouseEvent, 'ctrlKey'>): boolean {
+  return e.ctrlKey
+}
+
+/** The drag's last pointer position again, with the modifiers a key press
+ *  just changed: Ctrl pressed or let go mid-drag takes the snap, and the
+ *  guide it shows, away or back at once, without waiting for the pointer
+ *  to move. */
+export function replayWithKeys(
+  at: Pick<PointerEvent, 'pointerId' | 'clientX' | 'clientY'>,
+  key: KeyboardEvent,
+): PointerEvent {
+  return new PointerEvent('pointermove', {
+    pointerId: at.pointerId,
+    isPrimary: true,
+    clientX: at.clientX,
+    clientY: at.clientY,
+    altKey: key.altKey,
+    shiftKey: key.shiftKey,
+    ctrlKey: key.ctrlKey,
+    metaKey: key.metaKey,
+  })
+}
+
+/** The mouse is usually let go before ⌥: the drag's own keyup listener is
+ *  already gone by then, and a bare Alt keyup toggles the menu bar on Linux
+ *  Firefox/WebKitGTK. After a gesture that saw ⌥, swallow the next one. */
+export function swallowAltKeyupOnce() {
+  const off = () => {
+    window.removeEventListener('keyup', onKey, true)
+    window.removeEventListener('pointerdown', off, true)
+    clearTimeout(timer)
+  }
+  const onKey = (ev: KeyboardEvent) => {
+    if (ev.key !== 'Alt') return
+    ev.preventDefault()
+    off()
+  }
+  const timer = setTimeout(off, 2000)
+  window.addEventListener('keyup', onKey, true)
+  window.addEventListener('pointerdown', off, true)
 }
