@@ -74,10 +74,10 @@ const capture = (): ComponentCapture => ({
   warnings: [],
 })
 
-function mainOf(html: string): Tree.Element {
+function mainOf(html: string, tag = 'button'): Tree.Element {
   const stack: Tree.Node[] = [parse(`<!doctype html><html><body>${html}</body></html>`)]
   for (let node = stack.pop(); node; node = stack.pop()) {
-    if ('tagName' in node && node.tagName === 'button') return node
+    if ('tagName' in node && node.tagName === tag) return node
     if ('childNodes' in node) stack.push(...node.childNodes)
   }
   throw new Error('no button')
@@ -170,9 +170,29 @@ describe('building a component from captures', () => {
   it('keeps hover-only rules, drops the touch layout, and puts dark on Doop’s switch', () => {
     expect(component.css).toContain(String.raw`.hover\:underline:hover { text-decoration-line: underline; }`)
     expect(component.css).not.toContain('display: block')
+    /* over the variant rules, as `dark:` was over the variant's classes in the story */
     expect(component.css).toContain(
+      String.raw`[data-doop-theme="dark"][data-doop-theme="dark"][data-doop-theme="dark"] .dark\:bg-input\/30 { background-color: var(--input); }`,
+    )
+  })
+
+  it('keeps dark at the weight Tailwind gave it when no prop decides a class', () => {
+    const plain = capture()
+    plain.props = []
+    plain.variants = []
+    expect(buildKit([plain]).components[0]!.css).toContain(
       String.raw`[data-doop-theme="dark"] .dark\:bg-input\/30 { background-color: var(--input); }`,
     )
+  })
+
+  it('gives the root the page’s ink in dark too, with no more weight than the light one', () => {
+    const inked = capture()
+    inked.darkText = { color: 'rgb(244, 247, 246)' }
+    const css = buildKit([inked]).components[0]!.css
+    expect(css).toContain(':where(.sb-root) { --ring-offset: 2px;')
+    expect(css).toContain('color: rgb(17, 17, 17);')
+    expect(css).toContain(':where([data-doop-theme="dark"] .sb-root) { color: rgb(244, 247, 246); }')
+    expect(component.css).not.toContain(':where([data-doop-theme="dark"] .sb-root)')
   })
 
   it('makes theme colours tokens with their dark value, and keeps the rest on the root', () => {
@@ -212,12 +232,82 @@ describe('building a component from captures', () => {
     expect(buildKit([changed]).components[0]!.hash).not.toBe(component.hash)
   })
 
-  it('says when a variant changes the markup, and keeps only its root’s classes', () => {
+  it('draws an element a variant drops only where the prop does not drop it', () => {
     const odd = capture()
     odd.variants[0]!.capture!.html = `<button class="${CLASSES} border bg-transparent"><span class="label">Click me</span></button>`
     const built = buildKit([odd]).components[0]!
-    expect(built.notes.join('\n')).toContain('variant=outline changes the markup')
+    expect(built.notes.join('\n')).not.toContain('changes the markup')
+    expect(built.html).toContain('<svg data-doop-if="variant=default"></svg>')
     expect(built.css).toContain('.sb-root[data-variant="outline"] { border-width: 1px; }')
+  })
+
+  it('keeps what a value draws otherwise as conditional elements (a Dutch money field)', () => {
+    const field = (value: string, suffix: string | null) =>
+      `<div class="relative"><input class="h-10 w-full" value="${value}">${
+        suffix === null ? '' : `<div class="absolute"><span class="text-muted">${suffix}</span></div>`
+      }</div>`
+    const money: ComponentCapture = {
+      ...capture(),
+      title: 'Inputs/MoneyInput',
+      name: 'MoneyInput',
+      props: [
+        {
+          name: 'currency',
+          arg: 'currency',
+          kind: 'enum',
+          options: ['€', 'EUR', '$'],
+          values: ['€', 'EUR', '$'],
+          default: '€',
+        },
+        {
+          name: 'dutch',
+          arg: 'dutch',
+          kind: 'boolean',
+          options: ['false', 'true'],
+          values: [false, true],
+          default: 'false',
+        },
+      ],
+      texts: [],
+      base: story(field('45.50', '€'), ['.text-muted { color: grey; }']),
+      variants: [
+        { prop: 'currency', value: 'EUR', capture: story(field('45.50', 'EUR'), []) },
+        { prop: 'currency', value: '$', capture: story(field('45.50', '$'), []) },
+        { prop: 'dutch', value: 'true', capture: story(field('€ 45,50', null), []) },
+      ],
+    }
+    const built = buildKit([money]).components[0]!
+    expect(built.notes).toEqual([])
+    expect(built.html).toBe(
+      '<div class="sb-root relative" data-currency="€" data-dutch="false">' +
+        '<input class="h-10 w-full" value="45.50" data-doop-if="dutch=false">' +
+        '<input class="h-10 w-full" value="€ 45,50" data-doop-if="dutch=true">' +
+        '<div class="absolute" data-doop-if="dutch=false">' +
+        '<span class="text-muted" data-doop-if="currency=€">€</span>' +
+        '<span class="text-muted" data-doop-if="currency=EUR">EUR</span>' +
+        '<span class="text-muted" data-doop-if="currency=$">$</span>' +
+        '</div></div>',
+    )
+    /* the main is drawn as written: what its own values do not draw is hidden there */
+    expect(built.css).toContain(
+      '.sb-root:is(:not([data-dutch="true"])) [data-doop-if="dutch=true"] { display: none !important; }',
+    )
+    expect(built.css).toContain(
+      '.sb-root:is(:not([data-dutch="false"])) [data-doop-if="dutch=false"] { display: none !important; }',
+    )
+    const root = mainOf(built.html, 'div')
+    const enums = ['data-currency', 'data-dutch']
+    expect(unmatchedSelectors(built.css, root, enums)).toEqual([])
+    expect(extractComponentCss(built.css, root, 'cmp', enums).rawCss).toContain('display: none !important')
+  })
+
+  it('joins the conditions of an element several props draw otherwise', () => {
+    const both = capture()
+    both.variants[0]!.capture!.html = button('border bg-transparent').replace('<svg></svg>', '<svg data-x="o"></svg>')
+    both.variants[1]!.capture!.html = button('bg-primary', 'h-8').replace('<svg></svg>', '')
+    const built = buildKit([both]).components[0]!
+    expect(built.html).toContain('<svg data-doop-if="variant=default &amp;&amp; size=default"></svg>')
+    expect(built.html).toContain('<svg data-x="o" data-doop-if="variant=outline"></svg>')
   })
 
   it('carries token and local variables referenced only by a variant', () => {

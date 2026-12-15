@@ -118,7 +118,8 @@ back to storing them.
   renders and through the short form without being stored. Detaching leaves `data-doop-detached-from`
   on the root and a frozen copy of the component's CSS scoped to it, one per revision per frame.
 - **Template markup**: `data-doop-prop` binds text, attributes, styles and custom properties;
-  `data-doop-if` makes elements conditional; `data-doop-slot` / `data-doop-slot-suggest` declare slots.
+  `data-doop-if` makes elements conditional (`tone=ghost`, `!icon`, `size!=sm`; `&&` joins conditions that
+  must all hold); `data-doop-slot` / `data-doop-slot-suggest` declare slots.
   Enum props exist only in the definition and set `data-<name>` on the root. Nested components are
   `<doop-use>` by id, so a rename cannot break them. The template attributes mean nothing on a
   `<doop-use>`: they are dropped with an `ignored_attribute` issue that says what to write instead.

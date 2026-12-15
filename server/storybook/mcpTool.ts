@@ -82,6 +82,7 @@ export function asCaptures(raw: unknown): ComponentCapture[] | string {
         }
       }),
       ...(strings(entry.darkVars) ? { darkVars: entry.darkVars as Record<string, string> } : {}),
+      ...(strings(entry.darkText) ? { darkText: entry.darkText as Record<string, string> } : {}),
       /* the CLI's screenshot of the story, for the fidelity check */
       ...(typeof entry.screenshot === 'string' &&
       entry.screenshot.length <= MAX_SCREENSHOT_CHARS &&
