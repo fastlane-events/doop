@@ -80,7 +80,7 @@ function mainOf(html: string, tag = 'button'): Tree.Element {
     if ('tagName' in node && node.tagName === tag) return node
     if ('childNodes' in node) stack.push(...node.childNodes)
   }
-  throw new Error('no button')
+  throw new Error(`no ${tag}`)
 }
 
 describe('reading a Storybook index', () => {
@@ -299,6 +299,20 @@ describe('building a component from captures', () => {
     const enums = ['data-currency', 'data-dutch']
     expect(unmatchedSelectors(built.css, root, enums)).toEqual([])
     expect(extractComponentCss(built.css, root, 'cmp', enums).rawCss).toContain('display: none !important')
+  })
+
+  it('gives the root no classes from a render captured at another element (an older CLI)', () => {
+    const money = capture()
+    money.base = story(
+      '<div class="relative"><input class="h-10 border" value="45.50"><div class="absolute">€</div></div>',
+      [],
+    )
+    money.variants = [
+      { prop: 'variant', value: 'outline', capture: story('<input class="h-10 border" value="€ 45,50">', []) },
+    ]
+    const built = buildKit([money]).components[0]!
+    expect(built.html).toMatch(/^<div class="sb-root relative" /)
+    expect(built.notes.join('\n')).toContain('variant=outline changes the markup')
   })
 
   it('joins the conditions of an element several props draw otherwise', () => {

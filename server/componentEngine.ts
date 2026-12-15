@@ -455,7 +455,7 @@ function renderNode(el: Element, def: Revision, overrides: InstanceOverrides, op
     const condition = attrOf(child, IF_ATTR)
     if (condition !== undefined) {
       const parsed = parseConditions(condition)
-      if (parsed?.some((part) => !conditionHolds(part, propValue(def, overrides, part.prop)))) continue
+      if (parsed?.some((clause) => !conditionHolds(clause, propValue(def, overrides, clause.prop)))) continue
       setAttr(child, IF_ATTR, null)
     }
     if (part?.hidden) continue

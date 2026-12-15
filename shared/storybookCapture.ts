@@ -327,7 +327,7 @@ export async function storybookPage(command: StoryCommand): Promise<StoryAnswer>
       : []
     let root: Element | null = kids.length === 1 ? unwrap(kids[0]!) : kids.length ? holder : null
     /* a variant whose wrapper lost a child unwraps one deeper: the base render's root instead */
-    if (path && !select) root = atPath(holder, path) ?? root
+    if (path) root = atPath(holder, path) ?? root
     if (select) {
       root = holder?.querySelector(select) ?? document.querySelector(select)
       if (!root) throw new Error(`nothing in the story matches ${select}`)

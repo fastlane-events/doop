@@ -158,6 +158,8 @@ export async function acquireComponent(
   warnings.push(...baseCapture.warnings)
   const screenshot = await tab.screenshot?.()
 
+  /* every value at the element the base was captured at */
+  const at = select ? { select } : baseCapture.path ? { path: baseCapture.path } : {}
   const variants: ComponentCapture['variants'] = []
   const kept: CapturedProp[] = []
   let renders = 0
@@ -175,11 +177,7 @@ export async function acquireComponent(
       if (rendered.error) {
         variants.push({ prop: prop.name, value: String(value), error: rendered.error })
       } else {
-        const { capture } = await ask(
-          tab,
-          { kind: 'capture', inline, ...(select ? { select } : baseCapture.path ? { path: baseCapture.path } : {}) },
-          'capture',
-        )
+        const { capture } = await ask(tab, { kind: 'capture', inline, ...at }, 'capture')
         variants.push({ prop: prop.name, value: String(value), capture })
       }
       const reset = await ask(tab, { kind: 'args', args: {}, reset: true }, 'rendered')

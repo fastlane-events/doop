@@ -335,12 +335,16 @@ function planVariants(baseRoot: Element, capture: ComponentCapture): VariantPlan
   }
   const baseShape = shapeOf(base.elements)
   const sameShape = renders.filter((render) => shapeOf(render.elements) === baseShape)
+  const sameRoot = renders.filter((render) => render.elements[0]!.tagName === baseRoot.tagName)
   /* worked out on the markup as drawn, before the classes below move into rules */
   const alternates: VariantPlan['alternates'] = []
   for (const render of renders)
     if (render !== base && shapeOf(render.elements) !== baseShape) {
       const [prop, value] = Object.entries(render.shows).find(([name, shown]) => shown !== defaults[name]) ?? ['', '']
-      const markup = conditionValue(value) ? alternateOf(baseRoot, render.elements[0]!) : null
+      const markup =
+        conditionValue(value) && conditionValue(defaults[prop] ?? '')
+          ? alternateOf(baseRoot, render.elements[0]!)
+          : null
       if (markup) alternates.push({ prop, value, markup })
       else
         notes.push(
@@ -362,8 +366,9 @@ function planVariants(baseRoot: Element, capture: ComponentCapture): VariantPlan
     return markers.get(cls)!
   }
   base.elements.forEach((el, index) => {
-    /* the root in every render; a descendant only where the tree is the same */
-    const group = index === 0 ? renders : sameShape
+    /* the root in every render whose root is the same element (an older CLI unwrapped a wrapper
+       that lost a child down to that child); a descendant only where the tree is the same */
+    const group = index === 0 ? sameRoot : sameShape
     if (group.length < 2) return
     const classSets = group.map((render) => new Set(classesOf(render.elements[index]!)))
     const all = new Set(classSets.flatMap((set) => [...set]))
@@ -474,18 +479,19 @@ function alternateOf(base: Element, other: Element): Alternate | null {
 /** a value a `data-doop-if` can name */
 const conditionValue = (value: string) => value === value.trim() && value !== '' && !value.includes('&&')
 
-type Condition = { prop: string; value: string; holds: boolean }
-const conditionText = ({ prop, value, holds }: Condition) => `${prop}${holds ? '=' : '!='}${value}`
+/** One `prop=value` (or `prop!=value`) of a `data-doop-if`. */
+type Clause = { prop: string; value: string; holds: boolean }
+const clauseText = ({ prop, value, holds }: Clause) => `${prop}${holds ? '=' : '!='}${value}`
 const quoted = (value: string) => `"${value.replace(/["\\]/g, '\\$&')}"`
 
 /** Instances draw an element only where its conditions hold; the main is drawn as written, so a
  *  rule hides it there unless the main's own prop values hold them. */
-function mainRule(conditions: Condition[]): string {
+function mainRule(conditions: Clause[]): string {
   const fails = conditions.map(({ prop, value, holds }) => {
     const shows = `[data-${prop}=${quoted(value)}]`
     return holds ? `:not(${shows})` : shows
   })
-  const own = quoted(conditions.map(conditionText).join(' && '))
+  const own = quoted(conditions.map(clauseText).join(' && '))
   return `.${ROOT_CLASS}:is(${fails.join(', ')}) [${IF_ATTR}=${own}] { display: none !important; }`
 }
 
@@ -505,10 +511,10 @@ function applyAlternates(capture: ComponentCapture, plan: VariantPlan): { added:
       byProp.set(prop, (byProp.get(prop) ?? new Set()).add(value))
       hiddenBy.set(el, byProp)
     }
-    const shows: Condition[] = [{ prop, value, holds: true }]
-    if (markup.shown.length) css.add(mainRule(shows))
+    const shows: Clause = { prop, value, holds: true }
+    if (markup.shown.length) css.add(mainRule([shows]))
     for (const { el, parent, after } of markup.shown) {
-      setAttr(el, IF_ATTR, conditionText(shows[0]!))
+      setAttr(el, IF_ATTR, clauseText(shows))
       const anchor = after ? (lastAfter.get(after) ?? after) : lastFirst.get(parent)
       el.parentNode = parent
       parent.childNodes.splice(anchor ? parent.childNodes.indexOf(anchor) + 1 : 0, 0, el)
@@ -518,14 +524,14 @@ function applyAlternates(capture: ComponentCapture, plan: VariantPlan): { added:
     }
   }
   for (const [el, byProp] of hiddenBy) {
-    const conditions = [...byProp].flatMap(([name, values]): Condition[] => {
-      const prop = capture.props.find((p) => p.name === name)!
-      const others = prop.options.filter((option) => option !== prop.default)
-      return others.every((option) => values.has(option))
+    const conditions = [...byProp].flatMap(([name, values]): Clause[] => {
+      const prop = capture.props.find((p) => p.name === name)
+      const others = prop?.options.filter((option) => option !== prop.default) ?? []
+      return prop && others.every((option) => values.has(option))
         ? [{ prop: name, value: prop.default, holds: true }]
         : [...values].map((value) => ({ prop: name, value, holds: false }))
     })
-    setAttr(el, IF_ATTR, conditions.map(conditionText).join(' && '))
+    setAttr(el, IF_ATTR, conditions.map(clauseText).join(' && '))
     css.add(mainRule(conditions))
   }
   return { added, css: [...css] }
