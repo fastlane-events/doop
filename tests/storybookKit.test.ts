@@ -368,6 +368,26 @@ describe('building a component from captures', () => {
     expect(built.html).toContain('<span class="hint" data-doop-if="size=default">Hint</span>')
   })
 
+  it('drops a value’s element among siblings a structural rule counts (`last:pb-0`)', () => {
+    const stepper = capture()
+    const rules = [
+      ...RULES,
+      '.pb-6 { padding-bottom: 1.5rem; }',
+      String.raw`.last\:pb-0:last-child { padding-bottom: 0px; }`,
+    ]
+    const steps = (last: string) =>
+      `<button class="${CLASSES} bg-primary"><ol><li class="pb-6 last:pb-0">One</li><li class="pb-6 last:pb-0">${last}</li></ol></button>`
+    stepper.texts = []
+    stepper.base = story(steps('Two'), rules)
+    stepper.variants = [
+      { prop: 'variant', value: 'outline', capture: story(steps('Two!'), rules) },
+      { prop: 'size', value: 'sm', capture: story(steps('Two'), rules) },
+    ]
+    const built = buildKit([stepper]).components[0]!
+    expect(built.notes.join('\n')).toContain('variant=outline changes the markup')
+    expect(built.html).not.toContain('Two!')
+  })
+
   it('joins the conditions of an element several props draw otherwise', () => {
     const both = capture()
     both.variants[0]!.capture!.html = button('border bg-transparent').replace('<svg></svg>', '<svg data-x="o"></svg>')

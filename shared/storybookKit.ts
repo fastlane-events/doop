@@ -532,23 +532,32 @@ function compoundsOf(selector: string): { compound: string; combinator: string }
 }
 
 /** What the component's rules read off an element's neighbours or descendants: every compound of
- *  a `:has()`, the compound before a `~` or `+`, and the compound after a `+`. The main only hides
- *  an element a value adds, so those rules still see it there (a `has-[[data-variant=inset]]:`
- *  wrapper, a `peer-data-[variant=inset]:` sibling, the element after it no longer adjacent). */
+ *  a `:has()`, the compound before a `~` or `+`, the compound after a `+`, and the classes of a
+ *  rule that counts siblings. The main only hides an element a value adds, so those rules still
+ *  see it there (a `has-[[data-variant=inset]]:` wrapper, a `peer-data-[variant=inset]:` sibling,
+ *  the element after it no longer adjacent, a `last:pb-0` step no longer the last). */
 interface RelativeReads {
   /** an added element matching one of these changes what a rule matches */
   seen: string[]
   /** a base element matching one of these must keep the element before it */
   adjacent: string[]
+  /** an element added beside or into an element wearing one of these changes what a rule counts */
+  counted: Set<string>
 }
+
+const STRUCTURAL = /:(?:first-child|last-child|only-child|first-of-type|last-of-type|only-of-type|nth-[\w-]+\(|empty)/
+const CLASS_TOKEN = /\.((?:\\[0-9a-fA-F]{1,6}\s?|\\.|[\w-])+)/g
 
 function relativeReads(rules: string[]): RelativeReads {
   const seen = new Set<string>()
   const adjacent = new Set<string>()
+  const counted = new Set<string>()
   for (const rule of rules) {
     const peeled = peel(rule)
-    if (!peeled || !/:has\(|[~+]/.test(peeled.selector)) continue
+    if (!peeled || !/:has\(|[~+]|:(?:first|last|only|nth|empty)/.test(peeled.selector)) continue
     for (const selector of selectorList(peeled.selector)) {
+      if (STRUCTURAL.test(selector))
+        for (const [, name] of selector.matchAll(CLASS_TOKEN)) counted.add(unescapeCss(name!))
       for (const [, inner] of selector.matchAll(/:has\(((?:[^()]|\([^()]*\))*)\)/g))
         for (const each of selectorList(inner!.replace(/^\s*[>+~]/, '')))
           for (const { compound } of compoundsOf(each)) seen.add(compound)
@@ -560,7 +569,7 @@ function relativeReads(rules: string[]): RelativeReads {
       })
     }
   }
-  return { seen: [...seen], adjacent: [...adjacent] }
+  return { seen: [...seen], adjacent: [...adjacent], counted }
 }
 
 /** Whether a value's markup, hidden in the main, would still change what a relative rule matches. */
@@ -569,6 +578,7 @@ function readRelatively(markup: Alternate, reads: RelativeReads): boolean {
   if (added.some((el) => reads.seen.some((compound) => compoundMatches(el, compound)))) return true
   return markup.shown.some(({ parent, after }) => {
     const kids = elementKids(parent)
+    if ([parent, ...kids].some((el) => classesOf(el).some((cls) => reads.counted.has(cls)))) return true
     const next = after ? kids[kids.indexOf(after) + 1] : kids[0]
     return next !== undefined && reads.adjacent.some((compound) => compoundMatches(next, compound))
   })
