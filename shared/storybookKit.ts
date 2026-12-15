@@ -338,6 +338,7 @@ function planVariants(baseRoot: Element, capture: ComponentCapture): VariantPlan
   const sameRoot = renders.filter((render) => render.elements[0]!.tagName === baseRoot.tagName)
   /* worked out on the markup as drawn, before the classes below move into rules */
   const alternates: VariantPlan['alternates'] = []
+  const reads = relativeReads(renders.flatMap((render) => render.capture.rules))
   for (const render of renders)
     if (render !== base && shapeOf(render.elements) !== baseShape) {
       const [prop, value] = Object.entries(render.shows).find(([name, shown]) => shown !== defaults[name]) ?? ['', '']
@@ -345,7 +346,7 @@ function planVariants(baseRoot: Element, capture: ComponentCapture): VariantPlan
         conditionValue(value) && conditionValue(defaults[prop] ?? '')
           ? alternateOf(baseRoot, render.elements[0]!)
           : null
-      if (markup) alternates.push({ prop, value, markup })
+      if (markup && !readRelatively(markup, reads)) alternates.push({ prop, value, markup })
       else
         notes.push(
           `${prop}=${value} changes the markup, not only classes: Doop variants are CSS, so only its root's classes were kept`,
@@ -474,6 +475,103 @@ function alternateOf(base: Element, other: Element): Alternate | null {
   walk(base, other)
   const own = markup.shown.reduce((sum, { el }) => sum + elementsOf(el).length, 0)
   return own <= MAX_ALTERNATE_ELEMENTS ? markup : null
+}
+
+/** `\:` → `:`, `\31 ` → `1`: an identifier as the markup writes it. */
+const unescapeCss = (text: string) =>
+  text.replace(/\\(?:([0-9a-fA-F]{1,6})\s?|(.))/g, (_, hex: string | undefined, char: string | undefined) =>
+    hex ? String.fromCodePoint(parseInt(hex, 16)) : char!,
+  )
+
+const COMPOUND_PART =
+  /([.#]?)((?:\\[0-9a-fA-F]{1,6}\s?|\\.|[\w-])+)|\[\s*([\w-]+)\s*(?:(\S?=)\s*(?:"([^"]*)"|'([^']*)'|([^\]\s]+))\s*(?:[is]\s*)?)?\]|:{1,2}[\w-]+(?:\((?:[^()]|\([^()]*\))*\))?|\*/g
+
+/** Whether an element could match a compound selector: its tag, classes, id and attributes.
+ *  Pseudo-classes are not read, so it says yes to at least what the compound matches. */
+function compoundMatches(el: Element, compound: string): boolean {
+  for (const [, sigil, name, attrName, op, ...values] of compound.matchAll(COMPOUND_PART)) {
+    if (name !== undefined) {
+      const ident = unescapeCss(name)
+      const holds =
+        sigil === '.'
+          ? classesOf(el).includes(ident)
+          : sigil === '#'
+            ? attr(el, 'id') === ident
+            : el.tagName === ident.toLowerCase()
+      if (!holds) return false
+    } else if (attrName !== undefined) {
+      const actual = attr(el, attrName.toLowerCase())
+      if (actual === undefined) return false
+      if (op === '=' && actual !== unescapeCss(values.find((value) => value !== undefined) ?? '')) return false
+    }
+  }
+  return true
+}
+
+/** A selector's compounds, each with the combinator after it: `.a > .b ~ .c` →
+ *  `.a` `>`, `.b` `~`, `.c` ``. */
+function compoundsOf(selector: string): { compound: string; combinator: string }[] {
+  const out: { compound: string; combinator: string }[] = []
+  let depth = 0
+  let compound = ''
+  for (let i = 0; i < selector.length; i++) {
+    const char = selector[i]!
+    if (depth === 0 && /[\s>+~]/.test(char)) {
+      if (compound) out.push({ compound, combinator: ' ' })
+      compound = ''
+      if (!/\s/.test(char) && out.length) out[out.length - 1]!.combinator = char
+      continue
+    }
+    if (char === '\\') compound += selector[i++]
+    else if (char === '(' || char === '[') depth++
+    else if (char === ')' || char === ']') depth--
+    compound += selector[i] ?? ''
+  }
+  if (compound) out.push({ compound, combinator: '' })
+  return out
+}
+
+/** What the component's rules read off an element's neighbours or descendants: every compound of
+ *  a `:has()`, the compound before a `~` or `+`, and the compound after a `+`. The main only hides
+ *  an element a value adds, so those rules still see it there (a `has-[[data-variant=inset]]:`
+ *  wrapper, a `peer-data-[variant=inset]:` sibling, the element after it no longer adjacent). */
+interface RelativeReads {
+  /** an added element matching one of these changes what a rule matches */
+  seen: string[]
+  /** a base element matching one of these must keep the element before it */
+  adjacent: string[]
+}
+
+function relativeReads(rules: string[]): RelativeReads {
+  const seen = new Set<string>()
+  const adjacent = new Set<string>()
+  for (const rule of rules) {
+    const peeled = peel(rule)
+    if (!peeled || !/:has\(|[~+]/.test(peeled.selector)) continue
+    for (const selector of selectorList(peeled.selector)) {
+      for (const [, inner] of selector.matchAll(/:has\(((?:[^()]|\([^()]*\))*)\)/g))
+        for (const each of selectorList(inner!.replace(/^\s*[>+~]/, '')))
+          for (const { compound } of compoundsOf(each)) seen.add(compound)
+      const parts = compoundsOf(selector)
+      parts.forEach(({ compound, combinator }, i) => {
+        if (combinator !== '~' && combinator !== '+') return
+        seen.add(compound)
+        if (combinator === '+' && parts[i + 1]) adjacent.add(parts[i + 1]!.compound)
+      })
+    }
+  }
+  return { seen: [...seen], adjacent: [...adjacent] }
+}
+
+/** Whether a value's markup, hidden in the main, would still change what a relative rule matches. */
+function readRelatively(markup: Alternate, reads: RelativeReads): boolean {
+  const added = markup.shown.flatMap(({ el }) => elementsOf(el))
+  if (added.some((el) => reads.seen.some((compound) => compoundMatches(el, compound)))) return true
+  return markup.shown.some(({ parent, after }) => {
+    const kids = elementKids(parent)
+    const next = after ? kids[kids.indexOf(after) + 1] : kids[0]
+    return next !== undefined && reads.adjacent.some((compound) => compoundMatches(next, compound))
+  })
 }
 
 /** a value a `data-doop-if` can name */

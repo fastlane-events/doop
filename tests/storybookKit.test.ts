@@ -315,6 +315,59 @@ describe('building a component from captures', () => {
     expect(built.notes.join('\n')).toContain('variant=outline changes the markup')
   })
 
+  it('drops a value’s markup that a :has() or sibling rule would see where the main hides it', () => {
+    /* a shadcn Sidebar: the wrapper and the content read the variant off the sidebar element */
+    const layout = (variant: string) =>
+      `<div class="flex has-[[data-variant=inset]]:bg-sidebar"><div class="peer" data-variant="${variant}"><nav>Menu</nav></div>` +
+      `<main class="bg-background peer-data-[variant=inset]:m-2">Content</main></div>`
+    const rules = [
+      String.raw`.has-\[\[data-variant\=inset\]\]\:bg-sidebar:has([data-variant=inset]) { background-color: var(--sidebar); }`,
+      String.raw`.peer[data-variant=inset] ~ .peer-data-\[variant\=inset\]\:m-2 { margin: 0.5rem; }`,
+    ]
+    const sidebar: ComponentCapture = {
+      ...capture(),
+      title: 'Navigation/Sidebar',
+      name: 'Sidebar',
+      props: [
+        {
+          name: 'variant',
+          arg: 'variant',
+          kind: 'enum',
+          options: ['sidebar', 'floating', 'inset'],
+          values: ['sidebar', 'floating', 'inset'],
+          default: 'sidebar',
+        },
+      ],
+      texts: [],
+      base: story(layout('sidebar'), rules),
+      variants: [
+        { prop: 'variant', value: 'floating', capture: story(layout('floating'), rules) },
+        { prop: 'variant', value: 'inset', capture: story(layout('inset'), rules) },
+      ],
+    }
+    const built = buildKit([sidebar]).components[0]!
+    expect(built.html).not.toContain('data-variant="inset"')
+    expect(built.notes.join('\n')).toContain('variant=inset changes the markup')
+    /* nothing reads `floating` that way: it is still kept */
+    expect(built.html).toContain('<div class="peer" data-variant="floating" data-doop-if="variant=floating">')
+  })
+
+  it('drops a value’s element that would come between two a `+` rule keeps adjacent', () => {
+    const adjacent = capture()
+    const rules = [...RULES, String.raw`.label + .hint { margin-top: 0.25rem; }`]
+    const field = (extra: string) =>
+      `<button class="${CLASSES} bg-primary"><span class="label">Click me</span>${extra}<span class="hint">Hint</span></button>`
+    adjacent.base = story(field(''), rules)
+    adjacent.variants = [
+      { prop: 'variant', value: 'outline', capture: story(field('<svg></svg>'), rules) },
+      { prop: 'size', value: 'sm', capture: story(field('').replace('<span class="hint">Hint</span>', ''), rules) },
+    ]
+    const built = buildKit([adjacent]).components[0]!
+    expect(built.notes.join('\n')).toContain('variant=outline changes the markup')
+    expect(built.html).not.toContain('<svg')
+    expect(built.html).toContain('<span class="hint" data-doop-if="size=default">Hint</span>')
+  })
+
   it('joins the conditions of an element several props draw otherwise', () => {
     const both = capture()
     both.variants[0]!.capture!.html = button('border bg-transparent').replace('<svg></svg>', '<svg data-x="o"></svg>')
