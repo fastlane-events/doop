@@ -484,12 +484,12 @@ const unescapeCss = (text: string) =>
   )
 
 const COMPOUND_PART =
-  /([.#]?)((?:\\[0-9a-fA-F]{1,6}\s?|\\.|[\w-])+)|\[\s*([\w-]+)\s*(?:(\S?=)\s*(?:"([^"]*)"|'([^']*)'|([^\]\s]+))\s*(?:[is]\s*)?)?\]|:{1,2}[\w-]+(?:\((?:[^()]|\([^()]*\))*\))?|\*/g
+  /([.#]?)((?:\\[0-9a-fA-F]{1,6}\s?|\\.|[\w-])+)|\[\s*([\w-]+)\s*(?:(\S?=)\s*(?:"([^"]*)"|'([^']*)'|([^\]\s]+))\s*(?:([is])\s*)?)?\]|:{1,2}[\w-]+(?:\((?:[^()]|\([^()]*\))*\))?|\*/g
 
 /** Whether an element could match a compound selector: its tag, classes, id and attributes.
  *  Pseudo-classes are not read, so it says yes to at least what the compound matches. */
 function compoundMatches(el: Element, compound: string): boolean {
-  for (const [, sigil, name, attrName, op, ...values] of compound.matchAll(COMPOUND_PART)) {
+  for (const [, sigil, name, attrName, op, double, single, bare, flag] of compound.matchAll(COMPOUND_PART)) {
     if (name !== undefined) {
       const ident = unescapeCss(name)
       const holds =
@@ -502,11 +502,20 @@ function compoundMatches(el: Element, compound: string): boolean {
     } else if (attrName !== undefined) {
       const actual = attr(el, attrName.toLowerCase())
       if (actual === undefined) return false
-      if (op === '=' && actual !== unescapeCss(values.find((value) => value !== undefined) ?? '')) return false
+      const wanted = unescapeCss(double ?? single ?? bare ?? '')
+      const same = flag === 'i' ? actual.toLowerCase() === wanted.toLowerCase() : actual === wanted
+      if (op === '=' && !same) return false
     }
   }
   return true
 }
+
+/** Whether a compound names a tag, class, id or attribute (`:not([hidden])` and `*` name none). */
+const namesSomething = (compound: string) =>
+  [...compound.matchAll(COMPOUND_PART)].some(([, , name, attrName]) => name !== undefined || attrName !== undefined)
+
+/** One escape at `at`: `\:` or a hex escape with the space that ends it. */
+const escapeAt = (text: string, at: number) => /^\\(?:[0-9a-fA-F]{1,6}\s?|.)/s.exec(text.slice(at))?.[0] ?? '\\'
 
 /** A selector's compounds, each with the combinator after it: `.a > .b ~ .c` →
  *  `.a` `>`, `.b` `~`, `.c` ``. */
@@ -522,23 +531,54 @@ function compoundsOf(selector: string): { compound: string; combinator: string }
       if (!/\s/.test(char) && out.length) out[out.length - 1]!.combinator = char
       continue
     }
-    if (char === '\\') compound += selector[i++]
-    else if (char === '(' || char === '[') depth++
+    if (char === '\\') {
+      const escape = escapeAt(selector, i)
+      compound += escape
+      i += escape.length - 1
+      continue
+    }
+    if (char === '(' || char === '[') depth++
     else if (char === ')' || char === ']') depth--
-    compound += selector[i] ?? ''
+    compound += char
   }
   if (compound) out.push({ compound, combinator: '' })
   return out
 }
 
+/** The selector lists inside a selector's own `:is()`, `:where()`, `:not()` and `:has()`. */
+function pseudoArgs(selector: string): { name: string; arg: string }[] {
+  const out: { name: string; arg: string }[] = []
+  for (let i = 0; i < selector.length; i++) {
+    if (selector[i] === '\\') {
+      i += escapeAt(selector, i).length - 1
+      continue
+    }
+    const name = /^:(is|where|not|has)\(/.exec(selector.slice(i))?.[1]
+    if (!name) continue
+    const start = i + name.length + 2
+    let depth = 1
+    let at = start
+    for (; at < selector.length && depth; at++) {
+      if (selector[at] === '\\') at += escapeAt(selector, at).length - 1
+      else if (selector[at] === '(') depth++
+      else if (selector[at] === ')') depth--
+    }
+    out.push({ name, arg: selector.slice(start, at - 1) })
+    i = at - 1
+  }
+  return out
+}
+
 /** What the component's rules read off an element's neighbours or descendants: every compound of
  *  a `:has()`, the compound before a `~` or `+`, the compound after a `+`, and the classes of a
- *  rule that counts siblings. The main only hides an element a value adds, so those rules still
- *  see it there (a `has-[[data-variant=inset]]:` wrapper, a `peer-data-[variant=inset]:` sibling,
- *  the element after it no longer adjacent, a `last:pb-0` step no longer the last). */
+ *  rule that counts siblings, inside `:is()` and the like too. The main only hides an element a
+ *  value adds, so those rules still see it there (a `has-[[data-variant=inset]]:` wrapper, a
+ *  `peer-data-[variant=inset]:` sibling, the element after it no longer adjacent, a `last:pb-0`
+ *  step no longer the last). */
 interface RelativeReads {
-  /** an added element matching one of these changes what a rule matches */
-  seen: string[]
+  /** an added element matching one of these changes what a rule matches; one that names nothing
+   *  (`space-y`'s `:not([hidden]) ~`) only under the parent the rule names */
+  seen: { compound: string; parent?: string }[]
   /** a base element matching one of these must keep the element before it */
   adjacent: string[]
   /** an element added beside or into an element wearing one of these changes what a rule counts */
@@ -548,34 +588,46 @@ interface RelativeReads {
 const STRUCTURAL = /:(?:first-child|last-child|only-child|first-of-type|last-of-type|only-of-type|nth-[\w-]+\(|empty)/
 const CLASS_TOKEN = /\.((?:\\[0-9a-fA-F]{1,6}\s?|\\.|[\w-])+)/g
 
+function readSelector(selector: string, reads: RelativeReads) {
+  if (STRUCTURAL.test(selector))
+    for (const [, name] of selector.matchAll(CLASS_TOKEN)) reads.counted.add(unescapeCss(name!))
+  const parts = compoundsOf(selector)
+  parts.forEach(({ compound, combinator }, i) => {
+    if (combinator !== '~' && combinator !== '+') return
+    const before = parts[i - 1]
+    reads.seen.push(
+      !namesSomething(compound) && before?.combinator === '>' ? { compound, parent: before.compound } : { compound },
+    )
+    if (combinator === '+' && parts[i + 1]) reads.adjacent.push(parts[i + 1]!.compound)
+  })
+  for (const { name, arg } of pseudoArgs(selector))
+    for (const each of selectorList(arg)) {
+      if (name === 'has') for (const { compound } of compoundsOf(each)) reads.seen.push({ compound })
+      readSelector(each, reads)
+    }
+}
+
 function relativeReads(rules: string[]): RelativeReads {
-  const seen = new Set<string>()
-  const adjacent = new Set<string>()
-  const counted = new Set<string>()
+  const reads: RelativeReads = { seen: [], adjacent: [], counted: new Set() }
   for (const rule of rules) {
     const peeled = peel(rule)
-    if (!peeled || !/:has\(|[~+]|:(?:first|last|only|nth|empty)/.test(peeled.selector)) continue
-    for (const selector of selectorList(peeled.selector)) {
-      if (STRUCTURAL.test(selector))
-        for (const [, name] of selector.matchAll(CLASS_TOKEN)) counted.add(unescapeCss(name!))
-      for (const [, inner] of selector.matchAll(/:has\(((?:[^()]|\([^()]*\))*)\)/g))
-        for (const each of selectorList(inner!.replace(/^\s*[>+~]/, '')))
-          for (const { compound } of compoundsOf(each)) seen.add(compound)
-      const parts = compoundsOf(selector)
-      parts.forEach(({ compound, combinator }, i) => {
-        if (combinator !== '~' && combinator !== '+') return
-        seen.add(compound)
-        if (combinator === '+' && parts[i + 1]) adjacent.add(parts[i + 1]!.compound)
-      })
-    }
+    if (peeled && (/:has\(|[~+]/.test(peeled.selector) || STRUCTURAL.test(peeled.selector)))
+      for (const selector of selectorList(peeled.selector)) readSelector(selector, reads)
   }
-  return { seen: [...seen], adjacent: [...adjacent], counted }
+  return reads
 }
 
 /** Whether a value's markup, hidden in the main, would still change what a relative rule matches. */
 function readRelatively(markup: Alternate, reads: RelativeReads): boolean {
-  const added = markup.shown.flatMap(({ el }) => elementsOf(el))
-  if (added.some((el) => reads.seen.some((compound) => compoundMatches(el, compound)))) return true
+  const added = markup.shown.flatMap(({ el, parent }) =>
+    elementsOf(el).map((each) => ({ el: each, parent: each === el ? parent : (each.parentNode as Element) })),
+  )
+  const seen = ({ el, parent }: (typeof added)[number]) =>
+    reads.seen.some(
+      (read) =>
+        compoundMatches(el, read.compound) && (read.parent === undefined || compoundMatches(parent, read.parent)),
+    )
+  if (added.some(seen)) return true
   return markup.shown.some(({ parent, after }) => {
     const kids = elementKids(parent)
     if ([parent, ...kids].some((el) => classesOf(el).some((cls) => reads.counted.has(cls)))) return true

@@ -315,15 +315,25 @@ describe('building a component from captures', () => {
     expect(built.notes.join('\n')).toContain('variant=outline changes the markup')
   })
 
-  it('drops a value’s markup that a :has() or sibling rule would see where the main hides it', () => {
+  it.each([
+    [
+      ':has()',
+      String.raw`.has-\[\[data-variant\=inset\]\]\:bg-sidebar:has([data-variant=inset]) { background-color: var(--sidebar); }`,
+    ],
+    [
+      'a Tailwind 3 peer',
+      String.raw`.peer[data-variant=inset] ~ .peer-data-\[variant\=inset\]\:m-2 { margin: 0.5rem; }`,
+    ],
+    [
+      'a Tailwind 4 peer',
+      String.raw`.peer-data-\[variant\=inset\]\:m-2:is(:where(.peer)[data-variant="inset"] ~ *) { margin: 0.5rem; }`,
+    ],
+  ])('drops a value’s markup that %s rule would see where the main hides it', (_, rule) => {
     /* a shadcn Sidebar: the wrapper and the content read the variant off the sidebar element */
     const layout = (variant: string) =>
       `<div class="flex has-[[data-variant=inset]]:bg-sidebar"><div class="peer" data-variant="${variant}"><nav>Menu</nav></div>` +
       `<main class="bg-background peer-data-[variant=inset]:m-2">Content</main></div>`
-    const rules = [
-      String.raw`.has-\[\[data-variant\=inset\]\]\:bg-sidebar:has([data-variant=inset]) { background-color: var(--sidebar); }`,
-      String.raw`.peer[data-variant=inset] ~ .peer-data-\[variant\=inset\]\:m-2 { margin: 0.5rem; }`,
-    ]
+    const rules = [rule]
     const sidebar: ComponentCapture = {
       ...capture(),
       title: 'Navigation/Sidebar',
@@ -350,6 +360,23 @@ describe('building a component from captures', () => {
     expect(built.notes.join('\n')).toContain('variant=inset changes the markup')
     /* nothing reads `floating` that way: it is still kept */
     expect(built.html).toContain('<div class="peer" data-variant="floating" data-doop-if="variant=floating">')
+  })
+
+  it('keeps a value’s markup a sibling rule reads only under another parent (`space-y`)', () => {
+    const spaced = capture()
+    const rules = [...RULES, String.raw`.space-y-2 > :not([hidden]) ~ :not([hidden]) { margin-top: 0.5rem; }`]
+    const card = (extra: string) =>
+      `<button class="${CLASSES} bg-primary"><div class="space-y-2"><p>One</p><p>Two</p></div><span class="label">Click me${extra}</span></button>`
+    spaced.base = story(card(''), rules)
+    spaced.variants = [
+      { prop: 'variant', value: 'outline', capture: story(card('<b>!</b>'), rules) },
+      { prop: 'size', value: 'sm', capture: story(card('').replace('<p>Two</p>', '<p>Two</p><p>Three</p>'), rules) },
+    ]
+    const built = buildKit([spaced]).components[0]!
+    expect(built.html).toContain('<b data-doop-if="variant=outline">!</b>')
+    /* in the `space-y-2` it is refused: a hidden sibling still counts there */
+    expect(built.html).not.toContain('Three')
+    expect(built.notes.join('\n')).toContain('size=sm changes the markup')
   })
 
   it('drops a value’s element that would come between two a `+` rule keeps adjacent', () => {
