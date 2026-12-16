@@ -109,6 +109,27 @@ describe('<doop-use>', () => {
     expect(actions.takeComponentIssues(page.id)).toEqual([])
   })
 
+  it('draws an element whose conditions joined by && all hold', () => {
+    const { mainFrame, page } = setup()
+    actions.updateFrame(
+      mainFrame.id,
+      {
+        html: framed(mainFrame.id).replace(
+          '<span class="label"',
+          '<span class="badge" data-doop-if="tone!=ghost &amp;&amp; icon">NEW</span><span class="label"',
+        ),
+      },
+      actor,
+    )
+    const drawn = (attrs: string) => {
+      actions.updateFrame(page.id, { html: doc(`<doop-use component="Button" ${attrs}/>`) }, actor)
+      return framed(page.id).includes('NEW')
+    }
+    expect(drawn('')).toBe(true)
+    expect(drawn('tone="ghost"')).toBe(false)
+    expect(drawn('icon="false"')).toBe(false)
+  })
+
   it('reports what it could not do instead of guessing', () => {
     const { page } = setup()
     actions.updateFrame(

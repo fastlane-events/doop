@@ -312,6 +312,12 @@ export function parseCondition(value: string): Condition | null {
   return { prop, negate: bang === '!' }
 }
 
+/** `dutch!=true && currency=€`: every part must hold. Null when any part is not a condition. */
+export function parseConditions(value: string): Condition[] | null {
+  const parts = value.split('&&').map(parseCondition)
+  return parts.every((part): part is Condition => part !== null) ? parts : null
+}
+
 export function conditionHolds(condition: Condition, value: string | undefined): boolean {
   const holds = condition.equals !== undefined ? value === condition.equals : value !== undefined && value !== 'false'
   return condition.negate ? !holds : holds

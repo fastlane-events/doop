@@ -33,7 +33,7 @@ import {
   renderRevOf,
   stateAtRev,
   parseBindings,
-  parseCondition,
+  parseConditions,
   parseStyle,
   serializeStyle,
   stableJson,
@@ -454,8 +454,8 @@ function renderNode(el: Element, def: Revision, overrides: InstanceOverrides, op
     const part = key ? overrides.parts?.[key] : undefined
     const condition = attrOf(child, IF_ATTR)
     if (condition !== undefined) {
-      const parsed = parseCondition(condition)
-      if (parsed && !conditionHolds(parsed, propValue(def, overrides, parsed.prop))) continue
+      const parsed = parseConditions(condition)
+      if (parsed?.some((clause) => !conditionHolds(clause, propValue(def, overrides, clause.prop)))) continue
       setAttr(child, IF_ATTR, null)
     }
     if (part?.hidden) continue
@@ -1864,8 +1864,8 @@ export function derivePropsAndSlots(
         ...descriptionOf(known),
       })
     }
-    const condition = parseCondition(attrOf(el, IF_ATTR) ?? '')
-    if (condition && isPropName(condition.prop) && !props.has(condition.prop)) {
+    for (const condition of parseConditions(attrOf(el, IF_ATTR) ?? '') ?? []) {
+      if (!isPropName(condition.prop) || props.has(condition.prop)) continue
       const known = declaredOf(declared, condition.prop)
       props.set(condition.prop, {
         name: condition.prop,

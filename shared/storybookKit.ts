@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { parseFragment, serializeOuter, type DefaultTreeAdapterTypes as Tree } from 'parse5'
-import type { ComponentCode, ComponentProp } from './components.ts'
+import { IF_ATTR, type ComponentCode, type ComponentProp } from './components.ts'
 import type { DesignTokenInput } from './designTokens.ts'
 import type { ComponentCapture, CapturedProp } from './storybookAcquire.ts'
 import type { StoryCapture } from './storybookCapture.ts'
@@ -312,6 +312,8 @@ interface VariantPlan {
   owned: Map<string, string[]>
   /** classes still worn somewhere in the base markup, whose rules stay as they are too */
   stillWorn: Set<string>
+  /** values that change the markup, kept as conditional elements */
+  alternates: { prop: string; value: string; markup: Alternate }[]
   notes: string[]
 }
 
@@ -333,12 +335,22 @@ function planVariants(baseRoot: Element, capture: ComponentCapture): VariantPlan
   }
   const baseShape = shapeOf(base.elements)
   const sameShape = renders.filter((render) => shapeOf(render.elements) === baseShape)
+  const sameRoot = renders.filter((render) => render.elements[0]!.tagName === baseRoot.tagName)
+  /* worked out on the markup as drawn, before the classes below move into rules */
+  const alternates: VariantPlan['alternates'] = []
+  const reads = relativeReads(renders.flatMap((render) => render.capture.rules))
   for (const render of renders)
     if (render !== base && shapeOf(render.elements) !== baseShape) {
       const [prop, value] = Object.entries(render.shows).find(([name, shown]) => shown !== defaults[name]) ?? ['', '']
-      notes.push(
-        `${prop}=${value} changes the markup, not only classes: Doop variants are CSS, so only its root's classes were kept`,
-      )
+      const markup =
+        conditionValue(value) && conditionValue(defaults[prop] ?? '')
+          ? alternateOf(baseRoot, render.elements[0]!)
+          : null
+      if (markup && !readRelatively(markup, reads)) alternates.push({ prop, value, markup })
+      else
+        notes.push(
+          `${prop}=${value} changes the markup, not only classes: Doop variants are CSS, so only its root's classes were kept`,
+        )
     }
 
   const owned = new Map<string, string[]>()
@@ -355,8 +367,9 @@ function planVariants(baseRoot: Element, capture: ComponentCapture): VariantPlan
     return markers.get(cls)!
   }
   base.elements.forEach((el, index) => {
-    /* the root in every render; a descendant only where the tree is the same */
-    const group = index === 0 ? renders : sameShape
+    /* the root in every render whose root is the same element (an older CLI unwrapped a wrapper
+       that lost a child down to that child); a descendant only where the tree is the same */
+    const group = index === 0 ? sameRoot : sameShape
     if (group.length < 2) return
     const classSets = group.map((render) => new Set(classesOf(render.elements[index]!)))
     const all = new Set(classSets.flatMap((set) => [...set]))
@@ -387,14 +400,314 @@ function planVariants(baseRoot: Element, capture: ComponentCapture): VariantPlan
       classesOf(el).filter((cls) => !classes.has(cls)),
     )
   const stillWorn = new Set(base.elements.flatMap(classesOf))
-  return { owned, stillWorn, notes }
+  return { owned, stillWorn, alternates, notes }
+}
+
+/* ------------------------------------------------------------------ */
+/* Markup a value changes                                              */
+
+/** past this many elements of its own a value's markup is not kept: Doop draws every one */
+const MAX_ALTERNATE_ELEMENTS = 200
+
+interface Alternate {
+  /** base elements the value does not draw: dropped, or drawn otherwise */
+  hidden: Element[]
+  /** the value's own elements, each in a base parent after a base element (null: first) */
+  shown: { el: Element; parent: Element; after: Element | null }[]
+}
+
+const isText = (node: Tree.Node): node is Tree.TextNode => node.nodeName === '#text'
+/** An element apart from its child elements: tag, attributes (classes too, or not), own text. */
+const ownOf = (el: Element, withClass = true) =>
+  JSON.stringify([
+    el.tagName,
+    el.attrs
+      .filter((a) => withClass || a.name !== 'class')
+      .map((a) => [a.name, a.value])
+      .sort(),
+    el.childNodes.filter(isText).map((child) => child.value.trim()),
+  ])
+const elementKids = (el: Element) => el.childNodes.filter(isElement)
+
+/** Index pairs of the longest run of children with the same tag in both lists, in order. */
+function sameTags(a: Element[], b: Element[]): [number, number][] {
+  const length = a.map(() => b.map(() => 0))
+  for (let i = a.length - 1; i >= 0; i--)
+    for (let j = b.length - 1; j >= 0; j--)
+      length[i]![j] =
+        a[i]!.tagName === b[j]!.tagName
+          ? 1 + (length[i + 1]?.[j + 1] ?? 0)
+          : Math.max(length[i + 1]?.[j] ?? 0, length[i]![j + 1] ?? 0)
+  const pairs: [number, number][] = []
+  for (let i = 0, j = 0; i < a.length && j < b.length;)
+    if (a[i]!.tagName === b[j]!.tagName) pairs.push([i++, j++])
+    else if ((length[i + 1]?.[j] ?? 0) >= (length[i]![j + 1] ?? 0)) i++
+    else j++
+  return pairs
+}
+
+/** What a value draws otherwise than the base: the elements it drops or draws differently, and
+ *  its own in their place. Null when its root differs (a component's root is never conditional)
+ *  or it draws too much of its own. */
+function alternateOf(base: Element, other: Element): Alternate | null {
+  if (ownOf(base, false) !== ownOf(other, false)) return null
+  const markup: Alternate = { hidden: [], shown: [] }
+  const walk = (a: Element, b: Element) => {
+    const as = elementKids(a)
+    const bs = elementKids(b)
+    let i = 0
+    let j = 0
+    let last: Element | null = null
+    for (const [pi, pj] of [...sameTags(as, bs), [as.length, bs.length]] as const) {
+      for (; i < pi; i++) markup.hidden.push((last = as[i]!))
+      for (; j < pj; j++) markup.shown.push({ el: bs[j]!, parent: a, after: last })
+      if (pi === as.length) break
+      if (ownOf(as[pi]!) === ownOf(bs[pj]!)) walk(as[pi]!, bs[pj]!)
+      else {
+        markup.hidden.push(as[pi]!)
+        markup.shown.push({ el: bs[pj]!, parent: a, after: as[pi]! })
+      }
+      last = as[pi]!
+      i++
+      j++
+    }
+  }
+  walk(base, other)
+  const own = markup.shown.reduce((sum, { el }) => sum + elementsOf(el).length, 0)
+  return own <= MAX_ALTERNATE_ELEMENTS ? markup : null
+}
+
+/** `\:` → `:`, `\31 ` → `1`: an identifier as the markup writes it. */
+const unescapeCss = (text: string) =>
+  text.replace(/\\(?:([0-9a-fA-F]{1,6})\s?|(.))/g, (_, hex: string | undefined, char: string | undefined) =>
+    hex ? String.fromCodePoint(parseInt(hex, 16)) : char!,
+  )
+
+const COMPOUND_PART =
+  /([.#]?)((?:\\[0-9a-fA-F]{1,6}\s?|\\.|[\w-])+)|\[\s*([\w-]+)\s*(?:(\S?=)\s*(?:"([^"]*)"|'([^']*)'|([^\]\s]+))\s*(?:([is])\s*)?)?\]|:{1,2}[\w-]+(?:\((?:[^()]|\([^()]*\))*\))?|\*/g
+
+/** Whether an element could match a compound selector: its tag, classes, id and attributes.
+ *  Pseudo-classes are not read, so it says yes to at least what the compound matches. */
+function compoundMatches(el: Element, compound: string): boolean {
+  for (const [, sigil, name, attrName, op, double, single, bare, flag] of compound.matchAll(COMPOUND_PART)) {
+    if (name !== undefined) {
+      const ident = unescapeCss(name)
+      const holds =
+        sigil === '.'
+          ? classesOf(el).includes(ident)
+          : sigil === '#'
+            ? attr(el, 'id') === ident
+            : el.tagName === ident.toLowerCase()
+      if (!holds) return false
+    } else if (attrName !== undefined) {
+      const actual = attr(el, attrName.toLowerCase())
+      if (actual === undefined) return false
+      const wanted = unescapeCss(double ?? single ?? bare ?? '')
+      const same = flag === 'i' ? actual.toLowerCase() === wanted.toLowerCase() : actual === wanted
+      if (op === '=' && !same) return false
+    }
+  }
+  return true
+}
+
+/** Whether a compound names a tag, class, id or attribute (`:not([hidden])` and `*` name none). */
+const namesSomething = (compound: string) =>
+  [...compound.matchAll(COMPOUND_PART)].some(([, , name, attrName]) => name !== undefined || attrName !== undefined)
+
+/** One escape at `at`: `\:` or a hex escape with the space that ends it. */
+const escapeAt = (text: string, at: number) => /^\\(?:[0-9a-fA-F]{1,6}\s?|.)/s.exec(text.slice(at))?.[0] ?? '\\'
+
+/** A selector's compounds, each with the combinator after it: `.a > .b ~ .c` →
+ *  `.a` `>`, `.b` `~`, `.c` ``. */
+function compoundsOf(selector: string): { compound: string; combinator: string }[] {
+  const out: { compound: string; combinator: string }[] = []
+  let depth = 0
+  let compound = ''
+  for (let i = 0; i < selector.length; i++) {
+    const char = selector[i]!
+    if (depth === 0 && /[\s>+~]/.test(char)) {
+      if (compound) out.push({ compound, combinator: ' ' })
+      compound = ''
+      if (!/\s/.test(char) && out.length) out[out.length - 1]!.combinator = char
+      continue
+    }
+    if (char === '\\') {
+      const escape = escapeAt(selector, i)
+      compound += escape
+      i += escape.length - 1
+      continue
+    }
+    if (char === '(' || char === '[') depth++
+    else if (char === ')' || char === ']') depth--
+    compound += char
+  }
+  if (compound) out.push({ compound, combinator: '' })
+  return out
+}
+
+/** The selector lists inside a selector's own `:is()`, `:where()`, `:not()` and `:has()`. */
+function pseudoArgs(selector: string): { name: string; arg: string }[] {
+  const out: { name: string; arg: string }[] = []
+  for (let i = 0; i < selector.length; i++) {
+    if (selector[i] === '\\') {
+      i += escapeAt(selector, i).length - 1
+      continue
+    }
+    const name = /^:(is|where|not|has)\(/.exec(selector.slice(i))?.[1]
+    if (!name) continue
+    const start = i + name.length + 2
+    let depth = 1
+    let at = start
+    for (; at < selector.length && depth; at++) {
+      if (selector[at] === '\\') at += escapeAt(selector, at).length - 1
+      else if (selector[at] === '(') depth++
+      else if (selector[at] === ')') depth--
+    }
+    out.push({ name, arg: selector.slice(start, at - 1) })
+    i = at - 1
+  }
+  return out
+}
+
+/** What the component's rules read off an element's neighbours or descendants: every compound of
+ *  a `:has()`, the compound before a `~` or `+`, the compound after a `+`, and the classes of a
+ *  rule that counts siblings, inside `:is()` and the like too. The main only hides an element a
+ *  value adds, so those rules still see it there (a `has-[[data-variant=inset]]:` wrapper, a
+ *  `peer-data-[variant=inset]:` sibling, the element after it no longer adjacent, a `last:pb-0`
+ *  step no longer the last). */
+interface RelativeReads {
+  /** an added element matching one of these changes what a rule matches; one that names nothing
+   *  (`space-y`'s `:not([hidden]) ~`) only under the parent the rule names */
+  seen: { compound: string; parent?: string }[]
+  /** a base element matching one of these must keep the element before it */
+  adjacent: string[]
+  /** an element added beside or into an element wearing one of these changes what a rule counts */
+  counted: Set<string>
+}
+
+const STRUCTURAL = /:(?:first-child|last-child|only-child|first-of-type|last-of-type|only-of-type|nth-[\w-]+\(|empty)/
+const CLASS_TOKEN = /\.((?:\\[0-9a-fA-F]{1,6}\s?|\\.|[\w-])+)/g
+
+function readSelector(selector: string, reads: RelativeReads) {
+  if (STRUCTURAL.test(selector))
+    for (const [, name] of selector.matchAll(CLASS_TOKEN)) reads.counted.add(unescapeCss(name!))
+  const parts = compoundsOf(selector)
+  parts.forEach(({ compound, combinator }, i) => {
+    if (combinator !== '~' && combinator !== '+') return
+    const before = parts[i - 1]
+    reads.seen.push(
+      !namesSomething(compound) && before?.combinator === '>' ? { compound, parent: before.compound } : { compound },
+    )
+    if (combinator === '+' && parts[i + 1]) reads.adjacent.push(parts[i + 1]!.compound)
+  })
+  for (const { name, arg } of pseudoArgs(selector))
+    for (const each of selectorList(arg)) {
+      if (name === 'has') for (const { compound } of compoundsOf(each)) reads.seen.push({ compound })
+      readSelector(each, reads)
+    }
+}
+
+function relativeReads(rules: string[]): RelativeReads {
+  const reads: RelativeReads = { seen: [], adjacent: [], counted: new Set() }
+  for (const rule of rules) {
+    const peeled = peel(rule)
+    if (peeled && (/:has\(|[~+]/.test(peeled.selector) || STRUCTURAL.test(peeled.selector)))
+      for (const selector of selectorList(peeled.selector)) readSelector(selector, reads)
+  }
+  return reads
+}
+
+/** Whether a value's markup, hidden in the main, would still change what a relative rule matches. */
+function readRelatively(markup: Alternate, reads: RelativeReads): boolean {
+  const added = markup.shown.flatMap(({ el, parent }) =>
+    elementsOf(el).map((each) => ({ el: each, parent: each === el ? parent : (each.parentNode as Element) })),
+  )
+  const seen = ({ el, parent }: (typeof added)[number]) =>
+    reads.seen.some(
+      (read) =>
+        compoundMatches(el, read.compound) && (read.parent === undefined || compoundMatches(parent, read.parent)),
+    )
+  if (added.some(seen)) return true
+  return markup.shown.some(({ parent, after }) => {
+    const kids = elementKids(parent)
+    if ([parent, ...kids].some((el) => classesOf(el).some((cls) => reads.counted.has(cls)))) return true
+    const next = after ? kids[kids.indexOf(after) + 1] : kids[0]
+    return next !== undefined && reads.adjacent.some((compound) => compoundMatches(next, compound))
+  })
+}
+
+/** a value a `data-doop-if` can name */
+const conditionValue = (value: string) => value === value.trim() && value !== '' && !value.includes('&&')
+
+/** One `prop=value` (or `prop!=value`) of a `data-doop-if`. */
+type Clause = { prop: string; value: string; holds: boolean }
+const clauseText = ({ prop, value, holds }: Clause) => `${prop}${holds ? '=' : '!='}${value}`
+const quoted = (value: string) => `"${value.replace(/["\\]/g, '\\$&')}"`
+
+/** Instances draw an element only where its conditions hold; the main is drawn as written, so a
+ *  rule hides it there unless the main's own prop values hold them. */
+function mainRule(conditions: Clause[]): string {
+  const fails = conditions.map(({ prop, value, holds }) => {
+    const shows = `[data-${prop}=${quoted(value)}]`
+    return holds ? `:not(${shows})` : shows
+  })
+  const own = quoted(conditions.map(clauseText).join(' && '))
+  return `.${ROOT_CLASS}:is(${fails.join(', ')}) [${IF_ATTR}=${own}] { display: none !important; }`
+}
+
+/** Each value's markup into the template as conditional elements: its own elements drawn when
+ *  the prop has that value, the base elements it replaces drawn only when no such value is set.
+ *  Returns the value's elements (whose rules must stay as they are) and the main's rules. */
+function applyAlternates(capture: ComponentCapture, plan: VariantPlan): { added: Element[]; css: string[] } {
+  const hiddenBy = new Map<Element, Map<string, Set<string>>>()
+  const added: Element[] = []
+  const css = new Set<string>()
+  /* the last element put after a base element (or first in a parent), so values keep their order */
+  const lastAfter = new Map<Element, Element>()
+  const lastFirst = new Map<Element, Element>()
+  for (const { prop, value, markup } of plan.alternates) {
+    for (const el of markup.hidden) {
+      const byProp = hiddenBy.get(el) ?? new Map<string, Set<string>>()
+      byProp.set(prop, (byProp.get(prop) ?? new Set()).add(value))
+      hiddenBy.set(el, byProp)
+    }
+    const shows: Clause = { prop, value, holds: true }
+    if (markup.shown.length) css.add(mainRule([shows]))
+    for (const { el, parent, after } of markup.shown) {
+      setAttr(el, IF_ATTR, clauseText(shows))
+      const anchor = after ? (lastAfter.get(after) ?? after) : lastFirst.get(parent)
+      el.parentNode = parent
+      parent.childNodes.splice(anchor ? parent.childNodes.indexOf(anchor) + 1 : 0, 0, el)
+      if (after) lastAfter.set(after, el)
+      else lastFirst.set(parent, el)
+      added.push(el)
+    }
+  }
+  for (const [el, byProp] of hiddenBy) {
+    const conditions = [...byProp].flatMap(([name, values]): Clause[] => {
+      const prop = capture.props.find((p) => p.name === name)
+      const others = prop?.options.filter((option) => option !== prop.default) ?? []
+      return prop && others.every((option) => values.has(option))
+        ? [{ prop: name, value: prop.default, holds: true }]
+        : [...values].map((value) => ({ prop: name, value, holds: false }))
+    })
+    setAttr(el, IF_ATTR, conditions.map(clauseText).join(' && '))
+    css.add(mainRule(conditions))
+  }
+  return { added, css: [...css] }
 }
 
 /* a rule naming several variant classes, each decided more than one way, multiplies: past this
    the rest are cut (a prop decided in many ways is rare; what is left still draws the defaults) */
 const MAX_SELECTORS_A_RULE = 48
 
-/** Rules naming an owned class, rewritten to the selectors it now goes by. */
+/* A variant's rule reads up to two classes more than the class it was written for (a descendant's
+   `.sb-v1:is(.sb-root[data-tone="ok"] *)`). A dark rule beat that class in the story (Tailwind's
+   `dark:` reads `.dark` beside it) and must beat what it became: two more there as well. */
+const DARK_OVER_VARIANTS = DARK.repeat(3)
+
+/** Rules naming an owned class, rewritten to the selectors it now goes by; dark rules stay above
+ *  them. */
 function rewriteRules(rules: string[], plan: VariantPlan): string[] {
   if (!plan.owned.size) return rules
   const out: string[] = []
@@ -420,6 +733,9 @@ function rewriteRules(rules: string[], plan: VariantPlan): string[] {
       selectors = next
     }
     if (selectors.length > MAX_SELECTORS_A_RULE) selectors = selectors.slice(0, MAX_SELECTORS_A_RULE)
+    selectors = selectors.map((selector) =>
+      selector.startsWith(`${DARK} `) ? DARK_OVER_VARIANTS + selector.slice(DARK.length) : selector,
+    )
     out.push(wrap({ ...peeled, selector: [...new Set(selectors)].join(', ') }))
   }
   return out
@@ -505,6 +821,11 @@ function rootRule(capture: ComponentCapture, tokenNames: Set<string>): string {
   if (family) css += `\n.${ROOT_CLASS} { font-family: ${family}; }`
   const dark = own.filter(([name]) => capture.darkVars?.[name]).map(([name]) => `${name}: ${capture.darkVars![name]}`)
   if (dark.length) css += `\n${DARK} :where(.${ROOT_CLASS}) { ${dark.join('; ')}; }`
+  /* the page's ink in dark (the root rule above holds the light one), with no more weight than it */
+  const darkText = text
+    .filter(([name]) => capture.darkText?.[name])
+    .map(([name]) => `${name}: ${capture.darkText![name]}`)
+  if (darkText.length) css += `\n:where(${DARK} .${ROOT_CLASS}) { ${darkText.join('; ')}; }`
   return css
 }
 
@@ -528,9 +849,14 @@ function buildComponent(capture: ComponentCapture, tokenNames: Set<string>): Kit
      so it wears the defaults its variant rules read */
   for (const prop of capture.props) setAttr(root, `data-${prop.name}`, prop.default)
   const bound = bindTexts(root, capture.texts)
+  const alternates = applyAlternates(capture, plan)
+  for (const el of alternates.added) {
+    bound.push(...bindTexts(el, capture.texts))
+    for (const worn of elementsOf(el).flatMap(classesOf)) plan.stillWorn.add(worn)
+  }
   const allRules = [...capture.base.rules, ...capture.variants.flatMap((variant) => variant.capture?.rules ?? [])]
   const rules = rewriteRules(cleanRules(allRules), plan)
-  const css = [rootRule(capture, tokenNames), ...rules].join('\n')
+  const css = [rootRule(capture, tokenNames), ...rules, ...alternates.css].join('\n')
   const props: ComponentProp[] = [
     ...capture.props.map((prop) => ({
       name: prop.name,

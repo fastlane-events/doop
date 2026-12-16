@@ -39,7 +39,9 @@ An extension (`server/storybook/`, `src/integrations/storybook/`), removable as 
 ## Capturing a story
 
 - The root: `#storybook-root` (`#root` before v7)'s one visible child, else the root itself; when
-  the root is empty, the largest visible portal in `body`.
+  the root is empty, the largest visible portal in `body`. Each variant render is captured at the
+  base render's root (its child indexes under `#storybook-root`), not wherever its own markup
+  unwraps to: a wrapper that loses a child in one value must not hand that value its child's root.
 - HTML: the root cloned, scripts and Storybook scaffolding out, React/Radix generated ids out.
 - CSS: every rule in `document.styleSheets` (the CSSOM, so CSS-in-JS counts) that could apply to
   an element of the root with states, pseudo-elements and `:not()` relaxed, inside its
@@ -48,7 +50,8 @@ An extension (`server/storybook/`, `src/integrations/storybook/`), removable as 
   copied; the root's own computed text style is (font, colour, size, line height, smoothing), on
   `:where(.sb-root)` so the component's own rules win over it as they did in the story.
 - Custom properties the rules read, resolved transitively on the root, in light and (when the
-  Storybook has a dark theme: `globals.theme`, `backgrounds`, `prefers-color-scheme`) in dark.
+  Storybook has a dark theme: `globals.theme`, `backgrounds`, `prefers-color-scheme`) in dark;
+  the root's computed text style in dark too, where it differs (the page's ink).
 - URLs absolutized against their stylesheet. The CLI turns resources only it can reach into
   `data:` URIs, which the server uploads as assets (frames never hold base64).
 - The root's box, and in the server a PNG of it for the fidelity check.
@@ -58,14 +61,22 @@ An extension (`server/storybook/`, `src/integrations/storybook/`), removable as 
 - Variant CSS: a class present in the renders of some values of a prop and not others belongs to
   that prop; its rules are rewritten to `.sb-root[data-<prop>="<value>"]` (root) or
   `.sb-v<k>:is(.sb-root[data-<prop>="<value>"] *)` (a descendant, marked `sb-v<k>`, one marker per class and prop condition), and the class
-  leaves the markup. Descendants only when the renders have the same element tree. A value whose
-  render differs in markup, not just classes, is noted (Doop variants are CSS).
+  leaves the markup. Descendants only when the renders have the same element tree.
+- Markup a value changes: where a value's render draws elements otherwise than the base (an
+  attribute, its text, an element more or less), with the same root, the template holds both: the
+  value's elements with `data-doop-if="<prop>=<value>"`, the base elements they replace with the
+  conditions of every value that replaces them joined by `&&` (`<prop>=<default>` when all its
+  values do). The main is drawn as written, so a rule hides there what its own values do not draw.
+  A value whose root differs, or that draws more than 200 elements of its own, is noted instead.
 - Rules: `(hover: hover)` unwrapped and `(hover: none)` dropped (canvas = desktop with a mouse);
   `.dark` gets `[data-doop-theme="dark"]` beside it; Tailwind's `--tw-*` defaults trimmed to the
-  ones used; duplicates out.
+  ones used; duplicates out. In a component with variant rules, a dark rule reads Doop's switch
+  three times: a variant rule reads up to two classes more than the class it came from, and a
+  `dark:` rule that beat that class in the story must beat what it became.
 - Tokens: a custom property whose value is a colour becomes a `color` token, `--radius*` a
   `radius`, `--font-*` with a family list a `fontFamily`; dark values as the `dark` theme. The rest
-  stay on the component's root rule (`.sb-root{--x:…}` plus a dark override).
+  stay on the component's root rule (`.sb-root{--x:…}` plus a dark override). The root's dark text
+  style sits on `:where([data-doop-theme="dark"] .sb-root)`, no heavier than the light one.
 - `description`: the story's `parameters.docs.description.component`, else "<title> from Storybook".
 
 ## Writing

@@ -45,6 +45,8 @@ export interface ComponentCapture {
   variants: { prop: string; value: string; capture?: StoryCapture; error?: string }[]
   /** custom properties whose value differs in dark */
   darkVars?: Record<string, string>
+  /** the root's text style where it differs in dark (its colour: the page's ink) */
+  darkText?: Record<string, string>
   /** base64 PNG of the base render, for the fidelity check */
   screenshot?: string
   warnings: string[]
@@ -156,6 +158,8 @@ export async function acquireComponent(
   warnings.push(...baseCapture.warnings)
   const screenshot = await tab.screenshot?.()
 
+  /* every value at the element the base was captured at */
+  const at = select ? { select } : baseCapture.path ? { path: baseCapture.path } : {}
   const variants: ComponentCapture['variants'] = []
   const kept: CapturedProp[] = []
   let renders = 0
@@ -173,7 +177,7 @@ export async function acquireComponent(
       if (rendered.error) {
         variants.push({ prop: prop.name, value: String(value), error: rendered.error })
       } else {
-        const { capture } = await ask(tab, { kind: 'capture', inline, ...(select ? { select } : {}) }, 'capture')
+        const { capture } = await ask(tab, { kind: 'capture', inline, ...at }, 'capture')
         variants.push({ prop: prop.name, value: String(value), capture })
       }
       const reset = await ask(tab, { kind: 'args', args: {}, reset: true }, 'rendered')
@@ -183,13 +187,19 @@ export async function acquireComponent(
 
   /* dark last: what differs in it is all the import needs */
   let darkVars: Record<string, string> | undefined
+  let darkText: Record<string, string> | undefined
   const names = Object.keys(baseCapture.vars)
-  if (names.length) {
+  const textNames = Object.keys(baseCapture.text).filter((name) => name !== 'font-family')
+  if (names.length || textNames.length) {
     if (meta.dark && 'globals' in meta.dark) await ask(tab, { kind: 'globals', globals: meta.dark.globals }, 'rendered')
     await tab.colorScheme?.(true)
-    const { vars } = await ask(tab, { kind: 'vars', names }, 'vars')
-    const differ = Object.entries(vars).filter(([name, value]) => value && value !== baseCapture.vars[name])
-    if (differ.length) darkVars = Object.fromEntries(differ)
+    const { vars, text = {} } = await ask(tab, { kind: 'vars', names, text: textNames }, 'vars')
+    const differ = (dark: Record<string, string>, light: Record<string, string>) => {
+      const entries = Object.entries(dark).filter(([name, value]) => value && value !== light[name])
+      return entries.length ? Object.fromEntries(entries) : undefined
+    }
+    darkVars = differ(vars, baseCapture.vars)
+    darkText = differ(text, baseCapture.text)
     await tab.colorScheme?.(false)
   }
 
@@ -204,6 +214,7 @@ export async function acquireComponent(
     base: baseCapture,
     variants,
     ...(darkVars ? { darkVars } : {}),
+    ...(darkText ? { darkText } : {}),
     ...(screenshot ? { screenshot: screenshot.toString('base64') } : {}),
     warnings,
   }

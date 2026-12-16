@@ -44,19 +44,22 @@ export interface StoryCapture {
   height: number
   /** things it drew that a component cannot hold: shadow DOM, canvas, a portal */
   warnings: string[]
+  /** where the root sits under the story's root, as child indexes: the variants are captured
+   *  at the same element, not wherever their markup unwraps to */
+  path?: number[]
 }
 
 export type StoryCommand =
   | { kind: 'meta' }
   | { kind: 'args'; args: Record<string, string | number | boolean>; reset?: boolean }
   | { kind: 'globals'; globals: Record<string, string> }
-  | { kind: 'vars'; names: string[] }
-  | { kind: 'capture'; inline: boolean; select?: string }
+  | { kind: 'vars'; names: string[]; text?: string[] }
+  | { kind: 'capture'; inline: boolean; select?: string; path?: number[] }
 
 export type StoryAnswer =
   | { kind: 'meta'; meta: StoryMeta }
   | { kind: 'rendered'; error?: string }
-  | { kind: 'vars'; vars: Record<string, string> }
+  | { kind: 'vars'; vars: Record<string, string>; text?: Record<string, string> }
   | { kind: 'capture'; capture: StoryCapture }
   | { kind: 'error'; error: string }
 
@@ -301,7 +304,20 @@ export async function storybookPage(command: StoryCommand): Promise<StoryAnswer>
     for (const sheet of [...document.styleSheets, ...document.adoptedStyleSheets]) visitSheet(sheet)
   }
 
-  const capture = async (inline: boolean, select?: string): Promise<StoryCapture> => {
+  /** The element `path` names under the story's root, when it is there and drawn. */
+  const atPath = (holder: Element | null, path: number[]) => {
+    let el: Element | undefined = holder ?? undefined
+    for (const index of path) el = el?.children[index]
+    return el && visible(el) ? el : null
+  }
+  const pathOf = (holder: Element, el: Element) => {
+    const path: number[] = []
+    for (let at = el; at !== holder && at.parentElement; at = at.parentElement)
+      path.unshift([...at.parentElement.children].indexOf(at))
+    return path
+  }
+
+  const capture = async (inline: boolean, select?: string, path?: number[]): Promise<StoryCapture> => {
     useDesktopMedia()
     await settle()
     const warnings: string[] = []
@@ -310,6 +326,8 @@ export async function storybookPage(command: StoryCommand): Promise<StoryAnswer>
       ? [...holder.children].filter((el) => !['SCRIPT', 'STYLE'].includes(el.tagName) && visible(el))
       : []
     let root: Element | null = kids.length === 1 ? unwrap(kids[0]!) : kids.length ? holder : null
+    /* a variant whose wrapper lost a child unwraps one deeper: the base render's root instead */
+    if (path) root = atPath(holder, path) ?? root
     if (select) {
       root = holder?.querySelector(select) ?? document.querySelector(select)
       if (!root) throw new Error(`nothing in the story matches ${select}`)
@@ -562,6 +580,7 @@ export async function storybookPage(command: StoryCommand): Promise<StoryAnswer>
     }
 
     const box = root.getBoundingClientRect()
+    const inHolder = !select && holder && holder.contains(root)
     return {
       html,
       rules,
@@ -571,6 +590,7 @@ export async function storybookPage(command: StoryCommand): Promise<StoryAnswer>
       width: Math.ceil(box.width),
       height: Math.ceil(box.height),
       warnings,
+      ...(inHolder ? { path: pathOf(holder, root) } : {}),
     }
   }
 
@@ -592,12 +612,11 @@ export async function storybookPage(command: StoryCommand): Promise<StoryAnswer>
     if (command.kind === 'vars') {
       const at = document.querySelector('[data-sb-capture-root]') ?? storyRoot() ?? document.documentElement
       const style = getComputedStyle(at)
-      return {
-        kind: 'vars',
-        vars: Object.fromEntries(command.names.map((name) => [name, style.getPropertyValue(name).trim()])),
-      }
+      const read = (names: string[]) =>
+        Object.fromEntries(names.map((name) => [name, style.getPropertyValue(name).trim()]))
+      return { kind: 'vars', vars: read(command.names), ...(command.text ? { text: read(command.text) } : {}) }
     }
-    return { kind: 'capture', capture: await capture(command.inline, command.select) }
+    return { kind: 'capture', capture: await capture(command.inline, command.select, command.path) }
   } catch (error) {
     return { kind: 'error', error: error instanceof Error ? error.message : String(error) }
   }
