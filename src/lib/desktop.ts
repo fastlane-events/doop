@@ -7,7 +7,7 @@
    false / no-ops and the app behaves exactly as before. */
 
 import { create } from 'zustand'
-import { navigate } from '../App'
+import { navigate } from '../lib/navigate'
 import { authClient } from './auth'
 import {
   type DesktopSignInProvider,
@@ -22,12 +22,16 @@ import {
 import { isDesktopShell } from './shell'
 import { initWindowFrame } from './windowFrame'
 import { codexSetupTarget } from './codexConnection'
+import { vibeSetupTarget } from './vibeConnection'
 import { forgetPendingConnect, isPendingConnect, parseDesktopConnectLink } from './desktopConnect'
 import { safeRelativeTarget } from './safeTarget'
 import { NO_CANVAS, isViewCommand, runViewCommand, syncViewMenu } from './viewMenu'
 import { initAppMenu } from './appMenu'
 import { pressedKey } from './keys'
 import { type Chord, matchesChord } from './actions/chords'
+import { NEW_CANVAS_SHORTCUT } from './actions/registry'
+import { api } from './api'
+import { posthog } from './posthog'
 
 export type CanvasTab = { id: string; name: string }
 
@@ -191,7 +195,7 @@ export function tabShortcutTarget(
 
 /** ⌘, (Ctrl+, elsewhere) opens Settings, as every Mac app and most desktop
  *  apps on Windows and Linux bind it. By physical key, like the tab chords. */
-export const SETTINGS_SHORTCUT: Chord = { code: 'Comma', mod: true }
+const SETTINGS_SHORTCUT: Chord = { code: 'Comma', mod: true }
 
 /** Where a shell-wide shortcut goes: a tab (tabShortcutTarget) or Settings.
  *  Null when the keys are neither. */
@@ -204,6 +208,49 @@ export function shellShortcutTarget(
   return tabShortcutTarget(e, tabs, mac)
 }
 
+/* ---------- ⌘N: a new canvas from any page ---------- */
+
+/** How a page makes a canvas; a promise settles once the canvas is made or
+ *  the attempt has failed. */
+type MakeCanvas = () => Promise<void> | void
+
+let pageNewCanvas: MakeCanvas | null = null
+/* a canvas is on its way: the key waits for it */
+let makingCanvas = false
+
+/** A page with its own way of making a canvas answers ⌘N while it is
+ *  mounted: an open canvas makes the new one beside it, in its workspace
+ *  (File → New canvas), and Home files it in the workspace on screen, with
+ *  that workspace's paywall. Returns the release. */
+export function claimNewCanvas(make: MakeCanvas): () => void {
+  pageNewCanvas = make
+  return () => {
+    if (pageNewCanvas === make) pageNewCanvas = null
+  }
+}
+
+/** A fresh canvas in a tab of its own: the strip's + button, and ⌘N on a
+ *  page that makes no canvases itself (Settings, Community). */
+export async function openNewCanvas() {
+  const canvas = await api.createCanvas('Untitled canvas')
+  posthog.capture('canvas_created', { workspace: false })
+  openCanvasTab(canvas.id, canvas.name)
+}
+
+/** ⌘N (Ctrl+N elsewhere), as Figma's desktop app binds it: the page that
+ *  claimed the key makes the canvas, else it is one of the account's own,
+ *  which takes a signed-in account. A second press while the first canvas
+ *  is still being made is dropped, so an impatient key makes one canvas. */
+export function newCanvasFromShortcut() {
+  if (makingCanvas) return
+  const make = pageNewCanvas ?? (userId ? openNewCanvas : null)
+  if (!make) return
+  makingCanvas = true
+  new Promise<void>((resolve) => resolve(make())).catch(console.error).finally(() => {
+    makingCanvas = false
+  })
+}
+
 export function closeAllTabs() {
   setTabs([])
   navigate('/')
@@ -213,7 +260,7 @@ export function closeAllTabs() {
  *  Settings) there is no tab to close, so the window closes as it would in a
  *  browser whose last tab is closed — which is what the shell did for every
  *  Cmd+W before its menu said "Close Tab". */
-export function closeActiveTab() {
+function closeActiveTab() {
   const path = location.pathname
   const id = path.match(/^\/c\/([^/]+)/)?.[1]
   if (id) {
@@ -326,7 +373,7 @@ async function completeDesktopConnect(urls: readonly string[]) {
 }
 
 async function handleDesktopLinks(urls: readonly string[]) {
-  const setup = urls.map(codexSetupTarget).find((target) => target !== null)
+  const setup = urls.map((url) => codexSetupTarget(url) ?? vibeSetupTarget(url)).find((target) => target !== null)
   if (setup) navigate(setup)
   await completeBrowserSignIn(urls)
   await completeDesktopConnect(urls)
@@ -397,12 +444,19 @@ export function initDesktopShell() {
     })
     .catch(console.error)
   listenForDesktopLinks()
-  /* capture phase, so a field that stops its keys (the zoom input, a colour
-     field) cannot swallow the tab and Settings shortcuts; a frame relays them from inside
-     too, text editing included (src/frame-runtime/keyRelay.ts) */
+  /* capture phase, so a field that stops its keys (the zoom input, a color
+     field) cannot swallow the tab, Settings and New canvas shortcuts; a frame
+     relays them from inside too, text editing included
+     (src/frame-runtime/keyRelay.ts) */
   document.addEventListener(
     'keydown',
     (e) => {
+      if (matchesChord(e, NEW_CANVAS_SHORTCUT)) {
+        e.preventDefault()
+        /* a held key makes one canvas */
+        if (!e.repeat) newCanvasFromShortcut()
+        return
+      }
       const target = shellShortcutTarget(e, useTabs.getState().tabs)
       if (target === null) return
       e.preventDefault()

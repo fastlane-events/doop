@@ -14,18 +14,25 @@ const mocks = vi.hoisted(() => ({
   addCard: vi.fn(() => Promise.resolve({})),
   uploadImageFrames: vi.fn<typeof import('../src/lib/frameClipboard').uploadImageFrames>().mockResolvedValue([]),
   agentAllowance: vi.fn(() => Promise.resolve({ used: 0, limit: 5, byoModel: false })),
+  agentRunners: vi.fn<() => Promise<import('../shared/agentRunner').AgentRunners>>(),
 }))
 vi.mock('../src/lib/api', () => ({
   api: {
     addCard: mocks.addCard,
     agentAllowance: mocks.agentAllowance,
     /* the composer's model picker lists the connections a task can run on */
-    agentRunners: () => Promise.resolve({ runners: [] }),
+    agentRunners: mocks.agentRunners,
+    /* the Activity tab reads its lines when shown */
+    canvasActivity: () => Promise.resolve([]),
   },
   ApiError: class ApiError extends Error {},
 }))
 vi.mock('../src/lib/posthog', () => ({ posthog: { capture: vi.fn() } }))
 vi.mock('../src/lib/auth', () => ({ authClient: { useSession: () => ({ data: { user: { id: 'alice' } } }) } }))
+vi.mock(import('../src/lib/me'), async (original) => ({
+  ...(await original()),
+  currentMe: () => ({ id: 'alice', name: 'Alice', email: 'alice@test.dev', admin: false, billing: true, plan: 'free' }),
+}))
 vi.mock('../src/lib/frameClipboard', () => ({ uploadImageFrames: mocks.uploadImageFrames }))
 vi.mock('../src/components/ChatPanel', () => ({ ChatPanel: () => null }))
 vi.mock('../src/components/MemoryPanel', () => ({ MemoryPanel: () => null }))
@@ -77,6 +84,7 @@ async function press(key: string, init: KeyboardEventInit = {}) {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  mocks.agentRunners.mockImplementation(() => Promise.resolve({ runners: [] }))
   useStore.setState({
     canvas,
     panelTab: 'tasks',
@@ -128,6 +136,29 @@ describe('the Agents tab composer', () => {
     expect(composer().value).toBe('')
   })
 
+  it('keeps the draft and explains that identical work is already in progress', async () => {
+    mocks.addCard.mockResolvedValueOnce({ submission: 'existing' })
+    await render()
+    await type('a welcome screen')
+    await press('Enter')
+    expect(composer().value).toBe('a welcome screen')
+    expect(useStore.getState().composerSend).toBeNull()
+    expect(useStore.getState().notice?.text).toContain('already in the queue')
+  })
+
+  it('only clears a failed draft once its retry is accepted', async () => {
+    mocks.addCard.mockResolvedValueOnce({ failedAt: 123, failureReason: 'No changes' })
+    await render()
+    await type('a welcome screen')
+    await press('Enter')
+    expect(composer().value).toBe('a welcome screen')
+    expect(container.textContent).toContain('No changes')
+    mocks.addCard.mockResolvedValueOnce({ submission: 'retry' })
+    await press('Enter')
+    expect(composer().value).toBe('')
+    expect(useStore.getState().composerSend?.status).toBe('sent')
+  })
+
   it('scopes the card to the selected frame', async () => {
     useStore.setState({
       canvas: {
@@ -162,6 +193,57 @@ describe('the Agents tab composer', () => {
         selector: '#subtitle',
         additionalTargets: [{ frameId: 'hero', selector: '#heading' }],
       },
+      undefined,
+    )
+  })
+
+  async function pasteImages(...sizes: number[]) {
+    const clipboard = new DataTransfer()
+    for (const [i, size] of sizes.entries()) {
+      const file = new File([], `page-${i}.png`, { type: 'image/png' })
+      Object.defineProperty(file, 'size', { value: size })
+      clipboard.items.add(file)
+    }
+    await act(async () => {
+      composer().dispatchEvent(new ClipboardEvent('paste', { clipboardData: clipboard, bubbles: true }))
+    })
+  }
+
+  it.each([
+    { scope: 'a personal canvas', workspaceId: undefined },
+    { scope: 'a workspace canvas', workspaceId: 'ws1' },
+  ])('accepts a 100 MB screenshot on $scope and flags one byte over', async ({ workspaceId }) => {
+    useStore.setState({ canvas: { ...canvas, workspaceId } })
+    await render()
+    const max = 100 * 1024 * 1024
+    await pasteImages(max, max + 1)
+    expect(container.querySelector('img[alt="page-0.png"]')).toBeTruthy()
+    expect(container.querySelector('img[alt="page-1.png"]')).toBeNull()
+    expect(container.textContent).toContain('“page-1.png” exceeds the 100 MB limit')
+  })
+
+  it('lets the server reassess a personal upload after a workspace upgrade without reloading', async () => {
+    await render()
+    await type('Match this reference')
+    await pasteImages(30 * 1024 * 1024)
+    mocks.uploadImageFrames.mockRejectedValueOnce(new Error('the limit is 25 MB on the Free plan'))
+    await press('Enter')
+    expect(container.textContent).toContain('the limit is 25 MB on the Free plan')
+    expect(mocks.addCard).not.toHaveBeenCalled()
+    expect(composer().value).toBe('Match this reference')
+    expect(container.querySelector('img[alt="page-0.png"]')).toBeTruthy()
+
+    // An admin added Alice to a paid workspace. The browser still has the Free plan cached.
+    mocks.uploadImageFrames.mockResolvedValueOnce([frameOn(canvas.id, 'reference')])
+    await press('Enter')
+    expect(mocks.uploadImageFrames).toHaveBeenCalledTimes(2)
+    expect(mocks.uploadImageFrames.mock.calls[1]?.[1][0]?.size).toBe(30 * 1024 * 1024)
+    expect(mocks.addCard).toHaveBeenCalledExactlyOnceWith(
+      canvas.id,
+      'Match this reference',
+      ['doop'],
+      ['reference'],
+      undefined,
       undefined,
     )
   })
@@ -267,5 +349,19 @@ describe('the Agents tab composer', () => {
     useStore.setState({ canvas: null }) // a reconnect, not a navigation
     useStore.setState({ canvas: { ...canvas, frames: [frameOn('c1', 'delivered')] } as Canvas })
     expect(useStore.getState().flyTo).toMatchObject({ frameId: 'delivered' })
+  })
+
+  /* OpenAI ended the ChatGPT sign-in the composer would send to: anything
+     sent there fails, so it says so and points at the way back */
+  it('offers the reconnect when the picked connection is signed out', async () => {
+    mocks.agentRunners.mockImplementation(() =>
+      Promise.resolve({
+        runners: [{ provider: 'chatgpt', name: 'ChatGPT', model: 'gpt-6.2-sol', models: [], signedOut: true }],
+        default: 'chatgpt',
+      }),
+    )
+    await render()
+    expect(container.textContent).toContain('Your ChatGPT sign-in expired')
+    expect(Array.from(container.querySelectorAll('button')).some((b) => b.textContent === 'Reconnect')).toBe(true)
   })
 })

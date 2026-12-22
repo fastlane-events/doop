@@ -1,3 +1,5 @@
+import { placeInHead } from './htmlSlots.ts'
+
 /**
  * Custom fonts: font files uploaded to a library (a workspace's, or a
  * person's own for their personal canvases) and used in frames by family
@@ -9,9 +11,9 @@
  * browser runs it on its saves, the server on every frame write.
  */
 
-export const FONT_BLOCK_ATTR = 'data-doop-fonts'
+import { DOOP_ATTR } from './doopAttrs.ts'
 
-export const FONT_FORMATS = ['woff2', 'woff', 'truetype', 'opentype'] as const
+const FONT_FORMATS = ['woff2', 'woff', 'truetype', 'opentype'] as const
 export type FontFormat = (typeof FONT_FORMATS)[number]
 
 export type FontStyle = 'normal' | 'italic'
@@ -54,7 +56,7 @@ export function fontStack(family: string): string {
   return `${cssString(family)}, sans-serif`
 }
 
-const BLOCK_RE = new RegExp(`<style\\b[^>]*\\b${FONT_BLOCK_ATTR}\\b[^>]*>([\\s\\S]*?)</style>`, 'i')
+const BLOCK_RE = new RegExp(`<style\\b[^>]*\\b${DOOP_ATTR.fonts}\\b[^>]*>([\\s\\S]*?)</style>`, 'i')
 
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -73,6 +75,9 @@ export function decodeQuotes(html: string): string {
 export function usesFamily(html: string, family: string): boolean {
   /* CSS treats any run of whitespace inside a bare family name as one space */
   const name = family.trim().split(/\s+/).map(escapeRegExp).join('\\s+')
+  /* both patterns contain the name itself, so a text without it is settled by one quick scan:
+     a restyle asks this of every frame for every hosted family, and most name none of them */
+  if (!new RegExp(name, 'i').test(html)) return false
   const quoted = new RegExp(`(["'])\\s*${name}\\s*\\1`, 'i')
   const bare = new RegExp(`(?<![\\w-])${name}(?![\\w-])\\s*(?=[,;}"'!]|$)`, 'im')
   return quoted.test(html) || bare.test(html)
@@ -104,16 +109,8 @@ export function withFontFaces(html: string, library: readonly CustomFont[]): str
     const end = block.index + block[0].length - '</style>'.length
     return `${html.slice(0, end)}${block[1]?.endsWith('\n') ? '' : '\n'}${rules}\n${html.slice(end)}`
   }
-  const tag = `<style ${FONT_BLOCK_ATTR}>\n${rules}\n</style>`
-  const headOpen = /<head\b[^>]*>/i.exec(html)
-  if (headOpen) {
-    const at = headOpen.index + headOpen[0].length
-    return `${html.slice(0, at)}${tag}${html.slice(at)}`
-  }
-  /* no <head>: the parser hoists a leading <style> into the one it makes */
-  const htmlOpen = /<html\b[^>]*>/i.exec(html) ?? /<!doctype[^>]*>/i.exec(html)
-  const at = htmlOpen ? htmlOpen.index + htmlOpen[0].length : 0
-  return `${html.slice(0, at)}${tag}${html.slice(at)}`
+  const tag = `<style ${DOOP_ATTR.fonts}>\n${rules}\n</style>`
+  return placeInHead(html, tag)
 }
 
 /** How two spellings of a family compare: CSS matches names case-insensitively. */
@@ -125,7 +122,7 @@ export function familyKey(family: string): string {
 export function libraryFamilies(library: readonly CustomFont[]): string[] {
   const seen = new Map<string, string>()
   for (const font of [...library].sort((a, b) => a.createdAt - b.createdAt)) {
-    const key = font.family.toLowerCase()
+    const key = familyKey(font.family)
     if (!seen.has(key)) seen.set(key, font.family)
   }
   return [...seen.values()]

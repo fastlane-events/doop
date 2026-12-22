@@ -3,13 +3,14 @@ import { api, ApiError } from '../lib/api'
 import type { Allowance } from '../lib/api'
 import { posthog } from '../lib/posthog'
 import { useStore } from '../lib/store'
-import { navigate } from '../App'
+import { navigate } from '../lib/navigate'
 import { Button } from './ui/button'
+import { Pressable } from './ui/pressable'
 import { Modal, ModalActions, ModalLede, ModalTitle } from './ui/modal'
-import { cn } from '@/lib/utils'
 import { ACCOUNT_KIND_LABELS } from '../../shared/modelMenu'
-import type { RunnerProvider } from '../../shared/agentRunner'
+import { RUNNER_NAMES, type RunnerProvider } from '../../shared/agentRunner'
 import { isCustomProviderKind } from '../../shared/customProvider'
+import { isLocalProvider } from '../../shared/localAgent'
 import { t as translate, useT, type Translate } from '../lib/i18n'
 
 /**
@@ -43,6 +44,7 @@ function byoText(allowance: Allowance, t: Translate, provider: RunnerProvider | 
   const kind = provider ?? allowance.byoKind
   if (kind === 'gemini-cloud') return t('home.meterGeminiCloud')
   if (kind === 'claude-local') return t('home.meterClaudeLocal')
+  if (isLocalProvider(kind)) return t('home.meterCliAgent', { agent: RUNNER_NAMES[kind] })
   if (kind === 'chatgpt' || !kind) return t('home.meterChatgpt')
   if (isCustomProviderKind(kind)) {
     const custom = (provider ? name : undefined) ?? allowance.byoName
@@ -66,27 +68,6 @@ export function meterText(
   if (allowance.limit <= 0) return t('home.meterNoFreeTier')
   const left = Math.max(0, allowance.limit - allowance.used)
   return left === 0 ? t('home.meterUsedUp') : t('home.meterLeft', { left, count: allowance.limit })
-}
-
-export function MeterLine({ allowance }: { allowance: Allowance | null }) {
-  const t = useT()
-  if (!allowance) return null
-  /* their own account is behind the agent now — say so instead of counting,
-     and say it even where there is no free tier to count (limit 0) */
-  if (allowance.byoModel) {
-    return <span className="text-[12px] text-success-ink">{byoText(allowance, t, undefined)}</span>
-  }
-  /* no free tier on this server: say what connecting gets them instead of
-     counting tasks that don't exist */
-  if (allowance.limit <= 0) {
-    return <span className="text-[12px] text-ink-faint">{t('home.meterNoFreeTier')}</span>
-  }
-  const left = Math.max(0, allowance.limit - allowance.used)
-  return (
-    <span className={cn('text-[12px]', left === 0 ? 'text-accent-ink' : 'text-ink-faint')}>
-      {left === 0 ? t('home.meterUsedUpLine') : t('home.meterLeft', { left, count: allowance.limit })}
-    </span>
-  )
 }
 
 export function LimitWall({
@@ -130,7 +111,7 @@ export function LimitWall({
             onClick={() => {
               posthog.capture('resident_limit_connect_clicked')
               /* carry the canvas so Settings can send them straight back */
-              navigate(`/settings?from=${encodeURIComponent(`/c/${canvasId}`)}`)
+              navigate(`/settings?pane=agent&from=${encodeURIComponent(`/c/${canvasId}`)}`)
             }}
           >
             {t('home.wallConnectButton')}
@@ -141,15 +122,16 @@ export function LimitWall({
             one that picks up queued tasks — so it hands off instead of inlining
             the setup steps here where they read like a fix for the queued card */}
         <div className="mt-5 border-t border-line pt-4">
-          <p className="text-[12.5px] text-ink-faint">
+          <p className="text-body text-ink-faint">
             {t('home.wallMcp')}{' '}
-            <button
-              type="button"
-              className="font-semibold text-ink underline underline-offset-2"
+            <Pressable
+              layout="inline"
+              focus="ring"
+              className="font-medium text-ink underline underline-offset-2"
               onClick={onOpenConnect}
             >
               {t('home.wallMcpLink')}
-            </button>
+            </Pressable>
           </p>
         </div>
 

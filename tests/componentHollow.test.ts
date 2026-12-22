@@ -17,9 +17,9 @@ import * as actions from '../server/actions.ts'
 import { blankComponent } from '../server/components.ts'
 import { compactFrameHtml } from '../server/componentActions.ts'
 import { store } from '../server/store.ts'
-import { COMPONENT_ATTR, CSS_ATTR, INSTANCE_ATTR } from '../shared/components.ts'
 import type { Actor } from '../shared/types.ts'
 import { stubEnv, unstubAllEnvs } from './envStub.ts'
+import { DOOP_ATTR } from '../shared/doopAttrs.ts'
 
 /*
  * A hollow definition: the row lost its markup (an older write landed last, 2026-11-11)
@@ -52,7 +52,7 @@ function composedFrames() {
     main.id,
     {
       html: doc(
-        `<button class="btn" ${COMPONENT_ATTR}="${def.id}"><span data-doop-prop="label">Buy</span></button>`,
+        `<button class="btn" ${DOOP_ATTR.component}="${def.id}"><span data-doop-prop="label">Buy</span></button>`,
         '.btn { padding: 8px; background: teal }',
       ),
     },
@@ -83,8 +83,8 @@ describe('a hollow component', () => {
     const { def, page } = setup()
     const compact = compactFrameHtml(store.getFrame(page.id)!)
     expect(compact).not.toContain('<doop-use')
-    expect(compact).toContain(`${INSTANCE_ATTR}="${def.id}"`)
-    expect(compact).toContain(`${CSS_ATTR}="${def.id}"`)
+    expect(compact).toContain(`${DOOP_ATTR.instance}="${def.id}"`)
+    expect(compact).toContain(`${DOOP_ATTR.componentCss}="${def.id}"`)
     expect(compact).toContain('Go')
   })
 
@@ -93,15 +93,15 @@ describe('a hollow component', () => {
     const compact = compactFrameHtml(store.getFrame(page.id)!)
     actions.updateFrame(page.id, { html: compact.replace('<p>text</p>', '<p>edited</p>') }, actor)
     expect(html(page.id)).toContain('edited')
-    expect(html(page.id)).toContain(`${INSTANCE_ATTR}="${def.id}"`)
+    expect(html(page.id)).toContain(`${DOOP_ATTR.instance}="${def.id}"`)
     expect(html(page.id)).toContain('Go')
-    expect(html(page.id)).toMatch(new RegExp(`${CSS_ATTR}="${def.id}"[^>]*>[^<]*background: teal`))
+    expect(html(page.id)).toMatch(new RegExp(`${DOOP_ATTR.componentCss}="${def.id}"[^>]*>[^<]*background: teal`))
   })
 
   it('keeps the stylesheet of its instances through a whole write of their frame', () => {
     const { def, page } = setup()
     actions.updateFrame(page.id, { html: html(page.id).replace('<p>text</p>', '<p>moved</p>') }, actor)
-    expect(html(page.id)).toMatch(new RegExp(`${CSS_ATTR}="${def.id}"[^>]*>[^<]*background: teal`))
+    expect(html(page.id)).toMatch(new RegExp(`${DOOP_ATTR.componentCss}="${def.id}"[^>]*>[^<]*background: teal`))
   })
 
   it('gets its markup back from the next write of its main', () => {
@@ -111,31 +111,6 @@ describe('a hollow component', () => {
     expect(healed.template).toContain('Buy now')
     expect(healed.mainFrameId).toBe(main.id)
     expect(healed.rev).toBeGreaterThan(0)
-  })
-})
-
-describe('healing hollow components after boot', () => {
-  it('gives each its markup back from its main and leaves its instances as they are', async () => {
-    const { canvas, def, main, page } = setup()
-    const pageBefore = html(page.id)
-    const mainBefore = html(main.id)
-    const { healed, failed } = await actions.healHollowComponents()
-    expect(healed).toBeGreaterThanOrEqual(1)
-    expect(failed).toBe(0)
-    const now = store.getComponents(canvas.id).find((d) => d.id === def.id)!
-    expect(now.template).toContain('Buy')
-    expect(now.css).toContain('teal')
-    expect(now.mainFrameId).toBe(main.id)
-    expect(html(page.id)).toBe(pageBefore)
-    expect(html(main.id)).toBe(mainBefore)
-  })
-
-  it('counts one whose main is gone, and leaves it be', async () => {
-    const { canvas, def, main } = setup()
-    actions.updateFrame(main.id, { html: doc('<p>no main any more</p>') }, actor)
-    const result = await actions.healHollowComponents()
-    expect(result.noMain).toBeGreaterThanOrEqual(1)
-    expect(store.getComponents(canvas.id).find((d) => d.id === def.id)!.template).toBe('')
   })
 })
 
@@ -152,7 +127,7 @@ function nested() {
     cardMain.id,
     {
       html: doc(
-        `<div class="card" ${COMPONENT_ATTR}="${card.id}"><h2 data-doop-prop="title">Title</h2><doop-use component="Button" label="Inside"></doop-use></div>`,
+        `<div class="card" ${DOOP_ATTR.component}="${card.id}"><h2 data-doop-prop="title">Title</h2><doop-use component="Button" label="Inside"></doop-use></div>`,
         '.card { border: 1px solid }',
       ),
     },
@@ -165,7 +140,7 @@ function nested() {
     mixed.id,
     {
       html: doc(
-        `<span class="badge" ${COMPONENT_ATTR}="${badge.id}">New</span><doop-use component="Card" title="Hello"></doop-use><p>text</p>`,
+        `<span class="badge" ${DOOP_ATTR.component}="${badge.id}">New</span><doop-use component="Card" title="Hello"></doop-use><p>text</p>`,
         '.badge { color: red }',
       ),
     },
@@ -201,31 +176,5 @@ describe('an instance holding one of a hollow component', () => {
     const { mixed } = nested()
     actions.updateFrame(mixed.id, { html: html(mixed.id).replace('<p>text</p>', '<p>moved</p>') }, actor)
     expect(html(mixed.id)).toContain('Inside')
-  })
-
-  it('is left as it is when the frame it shares with a hollow main is healed', async () => {
-    const { canvas, badge, mixed } = nested()
-    const before = html(mixed.id)
-    await actions.healHollowComponents()
-    expect(store.getComponents(canvas.id).find((d) => d.id === badge.id)!.template).toContain('New')
-    expect(html(mixed.id)).toBe(before)
-  })
-})
-
-describe('healing, when a canvas does not load', () => {
-  it('counts its definitions as failed and goes on with the other canvases', async () => {
-    const broken = setup()
-    const fine = setup()
-    const load = store.withCanvas.bind(store)
-    const spy = vi
-      .spyOn(store, 'withCanvas')
-      .mockImplementation((id, work) =>
-        id === broken.canvas.id ? Promise.reject(new Error('read failed')) : load(id, work),
-      )
-    vi.spyOn(console, 'error').mockImplementation(() => {})
-    const result = await actions.healHollowComponents()
-    expect(result.failed).toBeGreaterThanOrEqual(1)
-    expect(store.getComponents(fine.canvas.id).find((d) => d.id === fine.def.id)!.template).toContain('Buy')
-    spy.mockRestore()
   })
 })

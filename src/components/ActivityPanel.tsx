@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import type { AgentTask } from '../../shared/types'
 import { canEditOpenCanvas, useStore } from '../lib/store'
-import { api } from '../lib/api'
+import { api, noticeFailure } from '../lib/api'
 import { authClient } from '../lib/auth'
 import { timeAgo } from '../lib/time'
 import { cn } from '@/lib/utils'
@@ -33,7 +33,7 @@ import { taskFrameId } from '../lib/taskFrame'
 import { useOpenThreadCount } from '../lib/comments'
 import { useT } from '@/lib/i18n'
 
-const emptyNote = 'px-4 py-6 text-center text-[12px] text-ink-faint'
+const emptyNote = 'px-4 py-6 text-center text-label text-ink-faint'
 
 /* Radix mounts a tab's content on switch, so this plays once per switch */
 const tabEnter =
@@ -44,11 +44,6 @@ const tabEnter =
 function reportLimit(err: unknown) {
   if (isResidentLimit(err)) useStore.getState().setLimitWall(true)
   else console.error(err)
-}
-
-/** How far a job with countable steps has come, as a whole percent. */
-function jobPercent(task: AgentTask): number {
-  return task.progress ? Math.round((task.progress.done / task.progress.total) * 100) : 0
 }
 
 function duration(t: AgentTask): string {
@@ -111,7 +106,7 @@ export function ActivityPanel({
               <PanelIconTab value="tasks" icon={<SparkIcon />} title={t('panels.activityAgents')}>
                 {t('panels.activityAgents')}
                 {working > 0 && (
-                  <em className="ml-[7px] text-[11px] font-normal not-italic text-ink-faint">{working}</em>
+                  <em className="ml-[7px] text-caption font-normal not-italic text-ink-faint">{working}</em>
                 )}
               </PanelIconTab>
             )}
@@ -126,7 +121,7 @@ export function ActivityPanel({
               /* open threads on this page: a count on the tab itself */
               badge={
                 openThreads > 0 && (
-                  <span className="absolute -top-1 -right-1 grid h-[14px] min-w-[14px] place-items-center rounded-lg bg-brand px-[3px] font-mono text-[8px] font-medium text-white">
+                  <span className="absolute -top-1 -right-1 grid h-[14px] min-w-[14px] place-items-center rounded-control bg-brand px-[3px] font-mono text-badge font-medium text-white">
                     {openThreads > 99 ? '99+' : openThreads}
                   </span>
                 )
@@ -314,11 +309,11 @@ function RecentTasks() {
       aria-label={t('panels.activityRecentTasks')}
       className={cn('flex min-h-0 flex-initial flex-col overflow-y-auto overscroll-contain pt-1.5', !hasMore && 'pb-1')}
     >
-      <h3 className="flex h-7 flex-none items-center px-3 text-[11.5px] font-normal text-ink-faint">
+      <h3 className="flex h-7 flex-none items-center px-3 text-caption font-normal text-ink-faint">
         {t('panels.activityRecentTasks')}
       </h3>
       {claimed.length === 0 ? (
-        <p className="px-3 pb-2 text-[12px] leading-[1.45] text-ink-faint">{t('panels.activityNoTasks')}</p>
+        <p className="px-3 pb-2 text-label text-ink-faint">{t('panels.activityNoTasks')}</p>
       ) : all ? (
         <>
           {working.length > 0 && <TaskGroup label={t('panels.activityWorkingOn')} tasks={working} />}
@@ -333,7 +328,7 @@ function RecentTasks() {
         <div className="sticky bottom-0 z-[1] flex flex-none bg-surface px-1.5 pt-0.5 pb-1">
           <Button
             variant="bare"
-            className="h-[26px] justify-start gap-1.5 rounded-[7px] px-1.5 text-[11.5px] font-normal text-ink-soft"
+            className="h-[26px] justify-start gap-1.5 rounded-row px-1.5 text-caption font-normal text-ink-soft"
             aria-expanded={all}
             onClick={toggle}
           >
@@ -350,7 +345,7 @@ function RecentTasks() {
 function TaskGroup({ label, tasks }: { label: string; tasks: AgentTask[] }) {
   return (
     <>
-      <h4 className="flex h-6 flex-none items-center px-3 pt-1 text-[11px] font-normal text-ink-faint">{label}</h4>
+      <h4 className="flex h-6 flex-none items-center px-3 pt-1 text-caption font-normal text-ink-faint">{label}</h4>
       {tasks.map((t) => (
         <RecentTaskRow key={t.id} task={t} />
       ))}
@@ -363,6 +358,10 @@ function taskTime(task: AgentTask): string {
   if (task.failedAt) return timeAgo(task.failedAt)
   if (task.endedAt) return timeAgo(task.endedAt)
   return duration(task)
+}
+
+function jobPercent(task: AgentTask): number {
+  return task.progress ? Math.round((task.progress.done / task.progress.total) * 100) : 0
 }
 
 /** One task: who, for whom, one time figure; then its mark and what it is doing.
@@ -409,7 +408,7 @@ function RecentTaskRow({ task }: { task: AgentTask }) {
         }
       }}
       className={cn(
-        'mx-1.5 grid animate-[chip-in_0.25s_ease] grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-[2px] rounded-[8px] px-1.5 py-2 text-[12px] leading-[18px]',
+        'mx-1.5 grid animate-[chip-in_0.25s_ease] grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-[2px] rounded-control px-1.5 py-2 text-label leading-4.5',
         frameId && 'cursor-pointer hover:bg-sub focus-visible:bg-sub focus-visible:outline-none',
       )}
     >
@@ -423,7 +422,7 @@ function RecentTaskRow({ task }: { task: AgentTask }) {
           <em className="truncate not-italic text-ink-faint">{t('panels.activityFor', { name: task.owner })}</em>
         )}
       </span>
-      <span className="text-[11px] text-ink-faint tabular-nums">{taskTime(task)}</span>
+      <span className="text-caption text-ink-faint tabular-nums">{taskTime(task)}</span>
       <span className="col-span-2 flex min-w-0 items-center gap-[7px] pl-[22px] text-ink-soft">
         <TaskMark task={task} />
         {/* one line, with the whole text on hover: a card's status is its
@@ -442,7 +441,7 @@ function RecentTaskRow({ task }: { task: AgentTask }) {
             title={t('panels.activityStopTitle')}
             onClick={(e) => {
               e.stopPropagation()
-              api.stopCard(canvasId, task.id).catch(console.error)
+              api.stopCard(canvasId, task.id).catch(noticeFailure(t('panels.activityStopFailed')))
             }}
           >
             {t('panels.activityStop')}
@@ -517,24 +516,51 @@ function TaskMark({ task }: { task: AgentTask }) {
   return <DotMatrix />
 }
 
-function ActivityList() {
+/** how long after a failed read of the activity lines the tab asks again */
+const ACTIVITY_RETRY_MS = 3000
+
+export function ActivityList() {
   const activity = useStore((s) => s.activity)
+  const read = useStore((s) => s.activityRead)
+  const canvasId = useStore((s) => s.canvas?.id)
   const t = useT()
+  const join = useStore((s) => s.activityJoin)
+  /* a read that failed is asked again while the tab stays open */
+  const [retry, setRetry] = useState(0)
+  /* the server keeps no lines in memory: they are read when the tab is shown, once per join (a
+     rejoin while a read is on its way starts another: the first one's answer is not taken) */
+  useEffect(() => {
+    if (!canvasId || read) return
+    let current = true
+    let again: ReturnType<typeof setTimeout> | undefined
+    api
+      .canvasActivity(canvasId)
+      .then((items) => {
+        if (current) useStore.getState().takeActivity(items, join)
+      })
+      .catch(() => {
+        if (current) again = setTimeout(() => setRetry((n) => n + 1), ACTIVITY_RETRY_MS)
+      })
+    return () => {
+      current = false
+      clearTimeout(again)
+    }
+  }, [canvasId, read, join, retry])
   return (
     <PanelBody className="py-2">
       {activity.length === 0 && <div className={emptyNote}>{t('panels.activityEmpty')}</div>}
       {activity.map((a) => (
-        <div key={a.id} className="flex animate-[chip-in_0.25s_ease] gap-2.5 px-3.5 py-2 text-[12px] leading-[1.45]">
+        <div key={a.id} className="flex animate-[chip-in_0.25s_ease] gap-2.5 px-3.5 py-2 text-label">
           <Dot className="mt-[5px]" style={{ background: a.actorColor }} />
           <div className="min-w-0">
             <div>
               <span className="font-medium">
                 {a.actorName}
-                <span className="ml-[5px] text-[11px] font-normal text-ink-faint">{a.actorKind}</span>
+                <span className="ml-[5px] text-caption font-normal text-ink-faint">{a.actorKind}</span>
               </span>{' '}
               <span className="text-ink-soft">{a.message}</span>
             </div>
-            <div className="mt-0.5 text-[11px] text-ink-faint">{timeAgo(a.at)}</div>
+            <div className="mt-0.5 text-caption text-ink-faint">{timeAgo(a.at)}</div>
           </div>
         </div>
       ))}

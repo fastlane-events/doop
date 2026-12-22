@@ -50,7 +50,7 @@ const input = (placeholderOrLabel: string) => {
     document.querySelector<HTMLInputElement>(`input[placeholder="${placeholderOrLabel}"]`) ??
     [...document.querySelectorAll<HTMLElement>('label, [data-row-label]')]
       .find((l) => l.textContent?.trim() === placeholderOrLabel)
-      ?.parentElement?.querySelector<HTMLInputElement>('input:not([type="color"])')
+      ?.parentElement?.querySelector<HTMLInputElement>('input')
   if (!el) throw new Error(`no input “${placeholderOrLabel}”`)
   return el
 }
@@ -117,7 +117,7 @@ describe('TokensSection', () => {
   }
   const pickTheme = (label: string) => act(() => themeRow(label).click())
 
-  it('lists tokens by type, colours first, under the default theme', () => {
+  it('lists tokens by type, colors first, under the default theme', () => {
     expect(text().indexOf('color-ink')).toBeLessThan(text().indexOf('spacing-4'))
     expect(themeRow('default').getAttribute('aria-checked')).toBe('true')
     expect(themeRow('dark').getAttribute('aria-checked')).toBe('false')
@@ -158,6 +158,21 @@ describe('TokensSection', () => {
     expect(updateFrame).not.toHaveBeenCalledWith('f1', expect.anything())
   })
 
+  it('uses the shared token picker and keeps the original CSS until a color is chosen', async () => {
+    act(() => button('color-ink').click())
+    await act(async () => button('Pick color').click())
+    expect(button('Color format').textContent).toBe('Hex')
+    const field = document.querySelector<HTMLInputElement>('input[aria-label="Hex color"]')!
+    const value = input('A CSS value, or var(--other) to alias a token')
+    expect(value.value).toBe('#111')
+    act(() => field.focus())
+    type(field, '12ab56')
+    act(() => field.blur())
+    expect(value.value).toBe('#12ab56')
+    expect(input('same as default').value).toBe('#eee')
+    expect(setToken).not.toHaveBeenCalled()
+  })
+
   it('opens a token with a row per theme, resets a theme, and saves only what changed', async () => {
     act(() => button('color-ink').click())
     expect(document.body.textContent).toContain('Edit Color token')
@@ -177,6 +192,23 @@ describe('TokensSection', () => {
     })
     /* only what changed: the rename and the cleared theme value */
     expect(setToken).toHaveBeenCalledWith('c1', '--color-ink', { newName: '--color-text', themes: { dark: null } })
+  })
+
+  it('edits the number on a click of its glyph, the scrub handle', () => {
+    act(() => button('spacing-4').click())
+    const glyph = document.querySelector<HTMLElement>('[title^="Drag to adjust"]')!
+    Object.assign(glyph, {
+      setPointerCapture: () => {},
+      releasePointerCapture: () => {},
+      hasPointerCapture: () => false,
+    })
+    act(() => {
+      for (const type of ['pointerdown', 'pointerup'])
+        glyph.dispatchEvent(new PointerEvent(type, { pointerId: 1, isPrimary: true, button: 0, bubbles: true }))
+    })
+    const focused = document.activeElement as HTMLInputElement
+    expect(focused.getAttribute('aria-label')).toBe('Value')
+    expect(focused.value).toBe('16')
   })
 
   it('keeps a value a teammate changed while the modal was open', async () => {
@@ -228,7 +260,9 @@ describe('TokensSection', () => {
       (el) => el.textContent?.trim() === 'Radius',
     )
     expect(item).toBeTruthy()
-    act(() => item!.dispatchEvent(new PointerEvent('pointerup', { bubbles: true })))
+    act(() => {
+      item!.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }))
+    })
     act(() => item!.click())
     expect(document.body.textContent).toContain('New Radius token')
     /* the next free stem-N name and the type's default value are prefilled */
@@ -254,7 +288,9 @@ describe('TokensSection', () => {
         (e) => e.textContent?.trim() === label,
       )
       if (!el) throw new Error(`no menu item “${label}”`)
-      act(() => el.dispatchEvent(new PointerEvent('pointerup', { bubbles: true })))
+      act(() => {
+        el.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }))
+      })
       act(() => el.click())
     }
     const rightClick = (label: string) =>
@@ -264,7 +300,9 @@ describe('TokensSection', () => {
         )
       })
     /* a double click on the name opens the rename too */
-    act(() => themeRow('dark').dispatchEvent(new MouseEvent('dblclick', { bubbles: true })))
+    act(() => {
+      themeRow('dark').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+    })
     expect(document.querySelector('input[aria-label="Rename dark"]')).toBeTruthy()
     act(() => {
       document

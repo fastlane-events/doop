@@ -1,6 +1,7 @@
 import { px } from './cssValues'
-import { patchStyle } from './styles'
+import { patchStyle } from './inlineStyle'
 import type { StylePatch } from './types'
+import { VECTOR_PAINT, vectorShapes } from '../lib/vectorShapes'
 
 /* A vector layer paints with SVG's fill and stroke, not the box's
    background and border: the Design panel's Fill and Stroke write these,
@@ -20,27 +21,6 @@ interface SplitPaint {
   shapes: SVGElement[]
   paint: StylePatch
   rest: StylePatch
-}
-
-const VECTOR_PAINT = ['fill', 'fill-opacity', 'stroke', 'stroke-width', 'stroke-opacity']
-const VECTOR_SHAPE = /^(path|rect|circle|ellipse|line|polyline|polygon)$/
-const VECTOR_SKIP =
-  /^(defs|clippath|mask|symbol|pattern|marker|lineargradient|radialgradient|filter|foreignobject|text)$/
-
-export function vectorShapes(el: Element | null): SVGElement[] {
-  if (!el || el.namespaceURI !== 'http://www.w3.org/2000/svg') return []
-  const tag = el.tagName.toLowerCase()
-  if (VECTOR_SHAPE.test(tag)) return [el as SVGElement]
-  if (tag !== 'svg' && tag !== 'g') return []
-  const shapes: SVGElement[] = []
-  ;(function walk(node: Element) {
-    for (let c = node.firstElementChild; c; c = c.nextElementSibling) {
-      const name = c.tagName.toLowerCase()
-      if (VECTOR_SHAPE.test(name)) shapes.push(c as SVGElement)
-      else if (!VECTOR_SKIP.test(name) && !(c.hasAttribute && c.hasAttribute('data-doop-defs'))) walk(c)
-    }
-  })(el)
-  return shapes
 }
 
 export function vectorInfo(el: Element): VectorPaint | null {

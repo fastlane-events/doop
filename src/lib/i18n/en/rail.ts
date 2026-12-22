@@ -14,6 +14,7 @@ export const rail = {
   workspaceCanvases: 'All canvases',
   workspacePeople: 'People',
   workspaceRules: 'Rules',
+  workspaceGroups: 'Groups',
   workspaceFonts: 'Fonts',
   workspaceAgents: 'Agents',
   workspaceLibraries: 'Libraries',

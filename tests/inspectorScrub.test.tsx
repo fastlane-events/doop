@@ -62,7 +62,17 @@ afterEach(() => {
   act(() => root.unmount())
   container.remove()
   vi.restoreAllMocks()
+  vi.useRealTimers()
 })
+
+/* The editor's pull cap and save delay run on timers: the tests about them fake the timers and move
+   the clock on, React's updates applied. performance.now stays real, so the last pull the cap
+   remembers and the clock it is read against agree. */
+const fakeTimers = () => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+const elapse = (ms: number) =>
+  act(async () => {
+    await vi.advanceTimersByTimeAsync(ms)
+  })
 
 it('previews a scrubbed X in the store and saves the drag once, as one undo step', async () => {
   const update = vi.spyOn(api, 'updateFrame').mockImplementation(async (id, patch) => ({ ...stored(), ...patch, id }))
@@ -125,7 +135,9 @@ it("leaves a teammate's move of the same frame out of the drag", async () => {
     unit.dispatchEvent(pointer('pointermove', 110))
   })
   act(() => useStore.getState().patchFrameLocal('f', { x: 400 }))
-  act(() => unit.dispatchEvent(pointer('pointerup', 110)))
+  act(() => {
+    unit.dispatchEvent(pointer('pointerup', 110))
+  })
   expect(update).toHaveBeenCalledTimes(1)
   expect(update).toHaveBeenCalledWith('f', { width: 770 })
   await act(() => undo())
@@ -153,7 +165,9 @@ it('commits a field typed before the drag on its own when Tab lands mid-drag', (
   /* the room echoes that save as the server's whole frame, still at the old width */
   act(() => useStore.getState().upsertFrame({ ...frame, x: 200, updatedAt: 11 }))
   expect(stored().width).toBe(760)
-  act(() => unit.dispatchEvent(pointer('pointerup', 110)))
+  act(() => {
+    unit.dispatchEvent(pointer('pointerup', 110))
+  })
   expect(stored().width).toBe(770)
   expect(update).toHaveBeenCalledTimes(2)
   expect(update).toHaveBeenLastCalledWith('f', { width: 770 })
@@ -212,7 +226,9 @@ it('scrubs rotation as one save, undoes to zero, and cancels without saving', as
   })
   expect(stored().rotation).toBe(30)
   expect(update).not.toHaveBeenCalled()
-  act(() => unit.dispatchEvent(pointer('pointerup', 130)))
+  act(() => {
+    unit.dispatchEvent(pointer('pointerup', 130))
+  })
   expect(update).toHaveBeenCalledExactlyOnceWith('f', { rotation: 30 })
   await act(() => undo())
   expect(update).toHaveBeenLastCalledWith('f', { rotation: 0 })
@@ -235,6 +251,7 @@ it('shows the HTML editor with the frame in it, with nothing to open and nothing
 })
 
 it('pulls a stream of remote updates into the editor at a capped rate, ending on the last', async () => {
+  fakeTimers()
   const editor = () => container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Edit the HTML"]')!.value
   const remote = (html: string) =>
     act(() => useStore.getState().setCanvas({ ...useStore.getState().canvas!, frames: [{ ...stored(), html }] }))
@@ -242,11 +259,12 @@ it('pulls a stream of remote updates into the editor at a capped rate, ending on
   remote('<h1>Two</h1>')
   remote('<h1>Three</h1>')
   expect(editor()).not.toBe('<h1>Three</h1>')
-  await act(() => new Promise((resolve) => setTimeout(resolve, 300)))
+  await elapse(300)
   expect(editor()).toBe('<h1>Three</h1>')
 })
 
 it('pulls in an update that arrived while the editor had focus once focus leaves', async () => {
+  fakeTimers()
   const editor = () => container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Edit the HTML"]')!
   const remote = (html: string) =>
     act(() => useStore.getState().setCanvas({ ...useStore.getState().canvas!, frames: [{ ...stored(), html }] }))
@@ -254,14 +272,15 @@ it('pulls in an update that arrived while the editor had focus once focus leaves
   /* the next update waits out the cap, and the editor takes focus meanwhile */
   remote('<h1>Two</h1>')
   act(() => editor().focus())
-  await act(() => new Promise((resolve) => setTimeout(resolve, 300)))
+  await elapse(300)
   expect(editor().value).toBe('<h1>One</h1>')
   act(() => editor().blur())
-  await act(() => new Promise((resolve) => setTimeout(resolve, 300)))
+  await elapse(300)
   expect(editor().value).toBe('<h1>Two</h1>')
 })
 
 it('keeps an edit whose save failed when focus leaves and a remote update arrives', async () => {
+  fakeTimers()
   vi.spyOn(api, 'updateFrame').mockRejectedValue(new Error('offline'))
   const editor = () => container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Edit the HTML"]')!
   act(() => editor().focus())
@@ -271,7 +290,7 @@ it('keeps an edit whose save failed when focus leaves and a remote update arrive
     editor().dispatchEvent(new Event('input', { bubbles: true }))
   })
   /* the save runs after 700ms and fails */
-  await act(() => new Promise((resolve) => setTimeout(resolve, 800)))
+  await elapse(800)
   expect(api.updateFrame).toHaveBeenCalled()
   act(() => editor().blur())
   act(() =>
@@ -279,11 +298,12 @@ it('keeps an edit whose save failed when focus leaves and a remote update arrive
       .getState()
       .setCanvas({ ...useStore.getState().canvas!, frames: [{ ...stored(), html: '<h1>Remote</h1>' }] }),
   )
-  await act(() => new Promise((resolve) => setTimeout(resolve, 300)))
+  await elapse(300)
   expect(editor().value).toBe('<h1>Typed</h1>')
 })
 
 it('keeps a newer edit when an older save finishes after it was typed', async () => {
+  fakeTimers()
   let finishOlder: (frame: Frame) => void = () => {}
   const update = vi
     .spyOn(api, 'updateFrame')
@@ -299,11 +319,11 @@ it('keeps a newer edit when an older save finishes after it was typed', async ()
   act(() => editor().focus())
   type('<h1>Older</h1>')
   /* the older edit's save starts after 700ms and stays in flight */
-  await act(() => new Promise((resolve) => setTimeout(resolve, 750)))
+  await elapse(750)
   expect(update).toHaveBeenCalledTimes(1)
   type('<h1>Newer</h1>')
   await act(async () => finishOlder({ ...stored(), html: '<h1>Older</h1>' }))
   act(() => editor().blur())
-  await act(() => new Promise((resolve) => setTimeout(resolve, 300)))
+  await elapse(300)
   expect(editor().value).toBe('<h1>Newer</h1>')
 })

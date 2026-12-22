@@ -5,7 +5,7 @@
    MuPDF (WebAssembly) reads the file. Each page is rendered twice: once
    into SVG, which carries the paths, gradients, clips and images, with the
    text stripped out, and once as structured text, which carries every
-   glyph with its font, size, colour and box. The embedded font programs
+   glyph with its font, size, color and box. The embedded font programs
    come out of the page's font resources, are completed into web-loadable
    OpenType files (`sfnt.ts`: a PDF subset lacks the tables a browser
    insists on, and a bare CFF program has no wrapper at all) and ride in
@@ -19,6 +19,7 @@
 import type { Font, PDFObject, PDFPage, Quad, Rect } from 'mupdf'
 import { cffInfo, completeTrueType, isCff, sfntTables, wrapCff, type FontMetrics } from './sfnt'
 import type { ImportedSvg, ImportOptions } from './svgImport'
+import { DOOP_ATTR } from '../../shared/doopAttrs'
 
 /** PDF points are 1/72 in, CSS px 1/96 in: a page keeps its printed size on screen. */
 const PX_PER_PT = 96 / 72
@@ -47,7 +48,7 @@ export interface PdfImportOptions {
   maxPages?: number
 }
 
-export const MAX_PDF_PAGES = 50
+const MAX_PDF_PAGES = 50
 /** A page's artwork budget: a chart or a map is many small paths. */
 const MAX_PAGE_LAYERS = 6000
 const MAX_PAGE_ELEMENTS = 20000
@@ -431,7 +432,7 @@ function union(a: Rect, b: Rect): Rect {
   return [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])]
 }
 
-/** Every line's runs: one run per stretch of one font, size and colour. */
+/** Every line's runs: one run per stretch of one font, size and color. */
 function textRuns(stext: import('mupdf').StructuredText): TextRun[] {
   const runs: TextRun[] = []
   let current: TextRun | null = null
@@ -511,7 +512,7 @@ function textElement(run: TextRun, fonts: Map<number, EmbeddedFont>, flags: Map<
     `font-family:${family};font-size:${px(run.size)};line-height:${px(lineHeight)};${weight}${style}` +
     `color:${run.color};white-space:pre;`
   const label = run.text.trim().slice(0, 40)
-  return `<p data-doop-drawing="text" data-name="${escapeHtml(label)}" style="${styles}">${escapeHtml(run.text)}</p>`
+  return `<p ${DOOP_ATTR.drawing}="text" data-name="${escapeHtml(label)}" style="${styles}">${escapeHtml(run.text)}</p>`
 }
 
 /* ---- artwork ---- */
@@ -539,7 +540,7 @@ function artworkSvg(mupdf: typeof import('mupdf'), page: PDFPage, bounds: Rect):
   )
 }
 
-/** Whether a JPEG has four colour components: a CMYK picture, which
+/** Whether a JPEG has four color components: a CMYK picture, which
  *  browsers show inverted or not at all. */
 function isCmykJpeg(bytes: Uint8Array): boolean {
   let at = 2
@@ -604,7 +605,7 @@ function fromBase64(text: string): Uint8Array {
 }
 
 /** Every inline picture in the markup, stored and referenced by URL instead. */
-async function storePictures(html: string, store: NonNullable<PdfImportOptions['storeImage']>): Promise<string> {
+export async function storePictures(html: string, store: NonNullable<PdfImportOptions['storeImage']>): Promise<string> {
   const pattern = /((?:xlink:href|href|src)=")data:(image\/[a-z+]+);base64,([^"]+)"/g
   const matches = [...html.matchAll(pattern)]
   if (!matches.length) return html
@@ -676,7 +677,7 @@ async function importPage(
   const texts = runs.map((run) => textElement(run, fonts, flags))
   const html =
     '<!doctype html>\n<html><head><meta charset="utf-8">' +
-    (faces.length ? `<style data-doop-pdf-fonts>${faces.join('\n')}</style>` : '') +
+    (faces.length ? `<style ${DOOP_ATTR.pdfFonts}>${faces.join('\n')}</style>` : '') +
     `</head><body style="margin:0;width:${width}px;height:${height}px;position:relative;overflow:hidden;background:#fff;">` +
     (artwork ? bodyOf(artwork.html) : '') +
     texts.join('') +

@@ -24,6 +24,7 @@ export const OPTIONS = {
   create: { type: 'string' },
   format: { type: 'string' },
   scale: { type: 'string' },
+  'delay-ms': { type: 'string' },
   quality: { type: 'string' },
   selector: { type: 'string', multiple: true },
   'fail-on-problems': { type: 'boolean' },
@@ -35,6 +36,10 @@ export const OPTIONS = {
   prune: { type: 'boolean' },
   skill: { type: 'boolean' },
   'no-browser': { type: 'boolean' },
+  device: { type: 'boolean' },
+  file: { type: 'string' },
+  refresh: { type: 'boolean' },
+  id: { type: 'string', multiple: true },
 } as const
 
 export interface Flags {
@@ -58,6 +63,7 @@ export interface Flags {
   create?: string
   format?: string
   scale?: string
+  'delay-ms'?: string
   quality?: string
   selector?: string[]
   'fail-on-problems'?: boolean
@@ -69,6 +75,10 @@ export interface Flags {
   prune?: boolean
   skill?: boolean
   'no-browser'?: boolean
+  device?: boolean
+  file?: string
+  refresh?: boolean
+  id?: string[]
 }
 
 /** What a command hands back: `text` for a reader, `data` for `--json`. */
@@ -81,7 +91,7 @@ export interface Outcome {
   exitCode?: number
 }
 
-export interface FrameSummary {
+interface FrameSummary {
   id: string
   name: string
   pageId?: string
@@ -94,7 +104,7 @@ export interface FrameSummary {
   hidden?: boolean
 }
 
-export interface CanvasInfo {
+interface CanvasInfo {
   id: string
   name: string
   pages: { id: string; name: string }[]

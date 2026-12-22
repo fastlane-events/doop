@@ -48,7 +48,7 @@ export interface StorybookImportInput {
   onProgress?: (status: string, done: number, total: number) => void
 }
 
-export class StorybookImportError extends Error {}
+class StorybookImportError extends Error {}
 
 const MAX_INDEX_BYTES = 20_000_000
 const MAX_FONT_FILES = 24
@@ -231,7 +231,7 @@ function toolContext(canvas: Canvas, actor: Actor, userId: string): ToolContext 
     actor,
     canRead: (id) => id === canvas.id,
     canEdit: (id) => id === canvas.id,
-    readableCanvases: () => [canvas],
+    readableCanvases: async () => [canvas],
     userId,
   }
 }

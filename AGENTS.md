@@ -1,27 +1,14 @@
+@.context/INDEX.md
+
 https://github.com/doop-design/doop
 
 # doop
 
 ## Shared Fastlane instructions
 
-Before working in this repository, read `/Users/dimitri/Code/faslane/AGENTS.md`
-when present. This is the shared guidance for Dimitri's local Fastlane workspace;
-it lives outside this Git root and is not automatically loaded by every agent.
-If it is absent in another checkout, follow this repository's instructions.
-`AGENTS.md` is authoritative here; `CLAUDE.md` is a relative symlink to it.
-
-## Working agreements
-
-- Only branch, commit, push or open a PR when Dimitri asks.
-- Other agents share these checkouts. Never use `git stash`, `git checkout .`,
-  `git reset --hard` or `git clean` to discard work.
-- Product ticket work belongs in a dedicated worktree or stack, not the main checkout.
-- Ask before running commands on the live box or Mac mini (`ssh fastlane-hz*`, `mini`).
-
-Before editing, read `.context/INDEX.md` and its root references:
-`.context/TECHSTACK.md`, `.context/DESIGN.md`, `.context/RELEASE.md` and
-`.context/CODESTYLE.md`. Read linked specs/plans relevant to the task.
-These are explicit read instructions for both assistants, not implicit imports.
+Before editing, read `/Users/dimitri/Code/faslane/AGENTS.md` when present, and `.context/INDEX.md`.
+`CLAUDE.md` is a symlink to this file. Commit, push or open a PR only when Dimitri asks. Checkouts
+are shared: never `git stash`, `checkout .`, `reset --hard` or `clean`. Ask before touching a live server.
 
 Doop is the open-source alternative to Paper.design: a multiplayer design canvas for humans and AI
 agents. Every design lives on a shareable Canvas (`/c/<id>`) holding Frames - artboards that
@@ -31,11 +18,8 @@ status, and an activity feed in realtime over one WebSocket room per canvas.
 
 ## Tech stack
 
-TypeScript/React/Express/Postgres (drizzle), realtime over `ws`, MCP server for agent access, Tauri
-desktop shell. Full details in `.context/TECHSTACK.md`, which `.context/INDEX.md` links.
-
-Always use the `clean-code:typescript` skill when writing or reviewing TypeScript code in this
-repo.
+The stack is in `.context/TECHSTACK.md`, feature behaviour in `.context/reference/`, and where
+documentation goes in `.context/INDEX.md`.
 
 ## First-time setup after clone
 
@@ -44,11 +28,23 @@ bun install
 bun run dev   # zero-config: embedded Postgres (pglite), server + web concurrently
 ```
 
-Or self-host via Docker: `docker compose up` (real Postgres, port 4400).
+To self-host with Docker and Postgres, run `docker compose up`. The app listens on port 4400.
 
 Node must match `.node-version`; the test suite refuses to start on another major. The app is at
-http://localhost:4300 (API on 4400), and `.claude/launch.json` names it `dev` for the preview
-tools. A second copy, such as another worktree, takes other ports: `PORT=4401 VITE_PORT=4301 bun run dev`.
+http://localhost:4300 (API on 4400). The preview tools use `dev` in `.claude/launch.json`.
+Use distinct ports for another worktree with
+`PORT=4401 VITE_PORT=4301 bun run dev`.
+Keep a separate data directory for each server. Never start a second server against the same
+`data/pg`. For a seeded app with its own ports and data, use `bun run local up` as described
+in the `local-app` skill.
+
+Always use the `clean-code:typescript` skill when writing or reviewing TypeScript code in this repo.
+
+## Optional add-ons
+
+Core must work without the separate `addons/` checkout. Run `bun run setup` in new worktrees
+and `bun run teardown` before removing them. When `addons/` exists, read `addons/README.md`
+before changing shared interfaces, editing add-ons or deploying the combined app.
 
 ## Project layout
 
@@ -58,18 +54,28 @@ src/components/ui/ - shadcn-generated UI primitives
 src/pages/         - route-level pages
 src/hooks/         - React hooks
 src/lib/           - client-side utilities
+src/frame-runtime/ - the script every sandboxed frame iframe runs
 server/            - Express backend, WebSocket room, MCP server, better-auth
 server/db/         - drizzle-orm schema (schema.ts, auth-schema.ts) and migrations
 shared/            - types/utilities shared between server and client
+actors/            - optional Durable Actors runtime for canvases (code and SQLite schema)
+workers/           - container images for work run outside the server (gemini/)
 desktop/           - Tauri desktop app wrapper
-desktop/src-tauri/ - Rust side of the desktop app (system webview: Windows, Linux)
-desktop/src-tauri-chromium/ - the same Rust sources on Chromium (CEF): the macOS app
+desktop/src-tauri/ - Rust side of the desktop app (system webview: Windows)
+desktop/src-tauri-chromium/ - the same Rust sources on Chromium (CEF): the macOS and Linux apps
+android/, ios/     - native mobile apps
+cli/               - the doop CLI (@doop-design/cli)
+vscode-extension/  - Doop for VS Code
+chrome-extension/  - Doop Capture, a Chrome extension
+claude-extension/, chatgpt-plugin/, cursor-plugin/, .cursor-plugin/ - agent app packages
+public/            - static files served as-is, including the embeddable doop-sync.js
+docs/              - longer guides
+release/           - store listing material (Chrome Web Store)
+screenshots/       - mobile screenshots of the app
+.context/          - agent context docs, starting at .context/INDEX.md
+.storybook/        - Storybook config (stories in src/stories/)
+.github/           - CI workflows and shared actions
+.husky/            - git hooks (lint-staged, commitlint)
 scripts/           - repo maintenance scripts
 tests/             - vitest test suite
 ```
-
-## Language
-
-TypeScript. Always use the `clean-code:typescript` skill when writing or reviewing TypeScript
-code. Formatter and lint rules are captured in `.context/CODESTYLE.md`, which `.context/INDEX.md`
-links.

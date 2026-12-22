@@ -21,11 +21,12 @@ const mocks = vi.hoisted(() => ({
   unban: vi.fn(),
 }))
 
-vi.mock('../src/App', () => ({ navigate: vi.fn() }))
+vi.mock('../src/lib/navigate', () => ({ navigate: vi.fn() }))
 vi.mock('../src/lib/posthog', () => ({ posthog: { capture: vi.fn() } }))
 /* the rail pulls in auth, workspaces and modals — none of it is under test */
 vi.mock('../src/components/AppRail', () => ({
   AppRail: ({ children }: { children?: ReactNode }) => <aside>{children}</aside>,
+  RailFooter: () => null,
   railLayout: '',
 }))
 vi.mock('../src/lib/api', async (importOriginal) => {
@@ -88,6 +89,8 @@ const hook = (id: string, url: string): WebhookInfo => ({
   lastAt: null,
   lastError: null,
   failures: 0,
+  canvasId: null,
+  createdByAgent: null,
 })
 const user = (id: string, name: string, banned: boolean): AdminUser => ({
   id,
@@ -111,6 +114,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount())
   container.remove()
+  history.replaceState(null, '', '/')
   vi.restoreAllMocks()
 })
 
@@ -171,10 +175,8 @@ it('removes a webhook only after the dialog is confirmed', async () => {
 
 it('bans and unbans accounts from /admin only after the dialog is confirmed', async () => {
   mocks.adminUsers.mockResolvedValue([user('u1', 'Ada', false), user('u2', 'Grace', true)])
+  history.replaceState(null, '', '/admin?pane=users')
   await mount(<Admin />)
-  /* the rail item also renders its count, so match the label as a prefix */
-  const accounts = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.startsWith('Accounts'))!
-  await act(async () => accounts.click())
 
   /* each account row's own Ban/Unban button: climb from the button to the
      widest ancestor that still holds no other ban control, then match its text */

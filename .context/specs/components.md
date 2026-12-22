@@ -79,7 +79,7 @@ A component's **stylesheet and head tags are not stored in the frames using it**
 component's `<style data-doop-component-css>` and marked head tags at the end of the head (and the token
 block first) wherever a document is rendered or handed on as self-contained: the browser before it posts a
 frame into its iframe, the server's renderer for every image and export, `get_frame` with
-`expand_components`, the version preview, a pinned reference, and everything sent to a client that does
+`expand_components`, the version preview and everything sent to a client that does
 not compose (the native apps, older bundles). A frame stored before this still carries its blocks; they are
 replaced on compose and dropped on its next write. `DOOP_LEAN_FRAME_STORAGE=false` is the temporary switch
 back to storing them.
@@ -126,7 +126,9 @@ back to storing them.
   image sources and link targets. A name comes from `data-name`, else the last class that is not a
   utility class, else what the element or its nearest ancestor is (`h1`-`h6` title, `button` / `a`
   label, `img` image, `li` item, otherwise text); a link's target is `link` or `<name>-link`.
-  `create_component` lists them as `inferred_props`.
+  `create_component` lists them as `inferred_props`. A rewrite through `update_component` keeps them
+  (and any other binding) where an element lines up with the old main and binds nothing of its own
+  (`carryBindings`), and names a prop left bound to nothing (`prop_unbound`).
 - **CSS**: what is passed as `css` to `create_component` / `update_component` sits in the main's frame
   as `<style data-doop-component-source="<id>">`, the component's own CSS, kept apart from the page's.
   Its rules naming something in the main are kept as matched. One naming nothing in the main as it
@@ -249,16 +251,16 @@ detach every instance on every frame in one synchronous request.
   revision stay as they were while the component built from it moves on. A copy import (`import_component`
   from a canvas that is not a workspace library) brings the deleted components its target is built from
   the same way: copied as they stand, still deleted, with no main. Tests:
-  `libraryDeletedComponents.test.ts`.
+  `libraryDeletedComponents.server.test.ts`.
 - A deleted definition is never purged, and does not count towards `MAX_COMPONENTS`.
 
-Tests: `componentSoftDelete.test.ts`, `componentSoftDeleteRoutes.test.ts`,
+Tests: `componentSoftDelete.test.ts`, `componentSoftDeleteRoutes.server.test.ts`,
 `componentSectionDeleted.test.tsx`.
 
 Compact storage tests: `frameRest.test.ts` (the round trip and its idempotence, overrides of every kind,
 element ids, a main's nested instances, a property-style run over frames made at random through the real
 write paths, the damaged-definition cases, cost, a changed main with pages in and out of memory),
-`compactFramesHttp.test.ts` (the real server and database under both settings: restarts, an inline edit
+`compactFrames.server.test.ts` (the real server and database under both settings: restarts, an inline edit
 kept as an override, versions, copies, a missing definition, a database holding both forms),
 `frameRerenderStore.test.ts` (the browser's side of a re-render), `componentsBehind.test.ts` and
 `componentsCatchUp.test.ts` (instances stored behind are current when read), `workBudgetCommit.test.ts`
@@ -293,7 +295,7 @@ dependency says what it updated (`WorkBudgetError.afterPartialWork`). `workBudge
 parse of each writing operation the one that goes over, and requires the operation to land whole or leave
 the canvas exactly as it was.
 Work outside any operation (a timer, a socket message) is counted per event-loop turn and only logged.
-Tests: `workBudget.test.ts`, `workBudgetHttp.test.ts`.
+Tests: `workBudget.test.ts`, `workBudget.server.test.ts`.
 
 ## Usage counts
 
@@ -330,7 +332,6 @@ instance; description and make-a-prop / make-a-slot on a main. Right-click and â
   `insert_instance`.
 - A component cannot pass its props on to a component nested in it. The nested one takes fixed
   values, or the spot is a slot each instance fills.
-- Figma import does not map Figma components to these.
 - A restored revision older than the 20 kept cannot be used for merging: its instance keeps its marker
   state and upgrades.
 - `@scope` is not used, so a host frame's own rules for the same class still apply to an instance.

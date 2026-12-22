@@ -7,8 +7,9 @@ import { beginBrowserSignIn, supportsBrowserSignIn } from '../lib/desktop'
 import type { DesktopSignInProvider, ProviderRedirects } from '../lib/desktopAuth'
 import { safeRelativeTarget } from '../lib/safeTarget'
 import { CODEX_SETUP_PATH } from '../lib/codexConnection'
+import { VIBE_SETUP_PATH } from '../lib/vibeConnection'
 import { EDITOR_CONNECT_PATH } from '../../shared/editorConnect'
-import { CLI_CONNECT_PATH } from '../../shared/cliConnect'
+import { CLI_CONNECT_PATH, CLI_DEVICE_PATH } from '../../shared/cliConnect'
 import { signupLanding } from '../../shared/firstCanvas'
 import { isDesktopShell } from '../lib/shell'
 import { posthog } from '../lib/posthog'
@@ -19,9 +20,10 @@ import { ArrowRightIcon } from '../components/ui/icons'
 import { Input } from '../components/ui/input'
 import { Field } from '../components/ui/field'
 import { Callout } from '../components/ui/callout'
-import { useT, type PlainMessageKey } from '../lib/i18n'
+import { useT, type PlainMessageKey, type Translate } from '../lib/i18n'
+import { emailChangeAwaitsSignIn, landingMessage, readEmailChangeLanding } from '../lib/emailChange'
 import type { LoginPolicy } from '../../shared/instanceSettings'
-import { SIGN_IN_PATH, withoutSignInError } from '../../shared/signInPath'
+import { authorizeResumePath, SIGN_IN_PATH, withoutSignInError } from '../../shared/signInPath'
 
 /* If login interrupted an MCP OAuth authorize redirect, send the browser
    back into the flow so the agent connection completes. */
@@ -51,14 +53,16 @@ function interruptedTarget(): string | null {
   if (
     location.pathname === '/oauth/consent' ||
     location.pathname === CODEX_SETUP_PATH ||
+    location.pathname === VIBE_SETUP_PATH ||
     location.pathname === EDITOR_CONNECT_PATH ||
-    location.pathname === CLI_CONNECT_PATH
+    location.pathname === CLI_CONNECT_PATH ||
+    location.pathname === CLI_DEVICE_PATH
   )
     return location.pathname + location.search
   const params = new URLSearchParams(location.search)
   const target = safeRelativeTarget(params.get('redirect_to') || params.get('redirect_uri'))
   if (target) return target
-  if (params.has('client_id') && params.has('response_type')) return `/api/auth/mcp/authorize${location.search}`
+  if (params.has('client_id') && params.has('response_type')) return authorizeResumePath(location.search)
   return null
 }
 
@@ -86,7 +90,7 @@ const TITLES: Record<AuthMode, PlainMessageKey> = {
   reset: 'auth.titleReset',
 }
 
-/** The redirect knobs shared by better-auth's social and oauth2 sign-ins. */
+/** The redirect knobs of better-auth's provider sign-ins. */
 interface ProviderStart extends ProviderRedirects {
   errorCallbackURL: string
 }
@@ -129,12 +133,10 @@ const SSO_ERROR_MESSAGES: Record<string, PlainMessageKey> = {
    come back) redirects here with ?error=<code> rather than throwing where
    ssoSignIn's own res.error check could see it — that check only ever
    catches failures of the *initiating* request (e.g. unknown providerId). */
-/* better-auth's OAuth callbacks relay an error thrown by our own user-create
+/* better-auth's OAuth callback relays an error thrown by our own user-create
    hook (SIGNUP_EMAIL_DOMAINS, see assertSignupDomainAllowed in
-   server/auth.ts) as the ?error= code itself, message with its spaces
-   turned into underscores. Neither the message's words nor an email domain
-   contain underscores, so flipping them back restores it verbatim. */
-const SIGNUP_RESTRICTED_PREFIX = 'Sign_up_is_restricted'
+   server/auth.ts) as ?error=<its code>&error_description=<its message>, and
+   the message is what is shown. */
 
 /** What to show for a provider failure: the server's own words when it sent
  *  any (`text`), else the message key for the code (`key`). */
@@ -143,8 +145,9 @@ type SsoError = { text: string } | { key: PlainMessageKey }
 function ssoErrorFromUrl(): SsoError | null {
   const params = new URLSearchParams(location.search)
   const code = params.get('error')
-  if (!code) return null
-  if (code.startsWith(SIGNUP_RESTRICTED_PREFIX)) return { text: code.replaceAll('_', ' ') }
+  /* an email-change link's error is its own, and stays for Settings to show
+     after sign-in (emailChangeLine) */
+  if (!code || readEmailChangeLanding(location.search)) return null
   const description = params.get('error_description')
   if (description) return { text: description }
   return { key: (Object.hasOwn(SSO_ERROR_MESSAGES, code) && SSO_ERROR_MESSAGES[code]) || 'auth.ssoFailed' }
@@ -212,7 +215,14 @@ function useOidcConfig(): OidcClientConfig {
    not open one unasked. Read once, at mount: the error code is taken off
    the address bar right after it is shown, and the policy arrives later. */
 function cardWantedByUrl(): boolean {
-  return ssoErrorFromUrl() !== null || new URLSearchParams(location.search).has('manual')
+  return (
+    ssoErrorFromUrl() !== null ||
+    new URLSearchParams(location.search).has('manual') ||
+    /* an email-change link: its line must be read, and only a password
+       account changes its email, so the provider is not the way in */
+    readEmailChangeLanding(location.search) !== null ||
+    emailChangeAwaitsSignIn(location.search)
+  )
 }
 
 function shouldAutoRedirect(config: OidcClientConfig, cardWanted: boolean): boolean {
@@ -225,6 +235,18 @@ function shouldAutoRedirect(config: OidcClientConfig, cardWanted: boolean): bool
    a moment, and this form remounts with fresh state — the notice would be
    gone before anyone read it. A page load (the sign-in landing) resets it. */
 let browserSignInNotice: string | null = null
+
+/* An email-change link opened signed out (server/emailChange.ts): the link
+   held until this sign-in, or, when it did not work, why. */
+function emailChangeLine(t: Translate): { text: string; failed: boolean } | null {
+  const landing = readEmailChangeLanding(location.search)
+  if (landing) {
+    const { key, failed } = landingMessage(landing)
+    return { text: t(key), failed }
+  }
+  if (emailChangeAwaitsSignIn(location.search)) return { text: t('account.emailChangeSignIn'), failed: false }
+  return null
+}
 
 /** `initialMode` opens the form on sign-up or sign-in, for a guest on a
  *  shared canvas who pressed one of the two (src/components/AccessBanner.tsx). */
@@ -241,13 +263,17 @@ export function AuthPage({
   const [name, setNameField] = useState('')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
+  const [emailChange] = useState(() => emailChangeLine(t))
   const [error, setError] = useState<string | null>(() => {
+    if (emailChange?.failed) return emailChange.text
     const sso = ssoErrorFromUrl()
     if (!sso) return null
     return 'key' in sso ? t(sso.key) : sso.text
   })
   /* informational state (not an error): "check your email" and friends */
-  const [notice, setNotice] = useState<string | null>(browserSignInNotice)
+  const [notice, setNotice] = useState<string | null>(
+    () => browserSignInNotice ?? (emailChange && !emailChange.failed ? emailChange.text : null),
+  )
   /* signin failed on an unverified email — offer a resend */
   const [unverified, setUnverified] = useState(false)
   /* set when the error's real fix is the other mode: signin with an unknown
@@ -275,9 +301,10 @@ export function AuthPage({
   const [redirecting, setRedirecting] = useState(false)
   useEffect(() => {
     if (!autoRedirect || redirecting) return
+    // oxlint-disable-next-line react/set-state-in-effect -- marks the round trip to the provider, an external system, as started
     setRedirecting(true)
     void ssoSignIn()
-    // eslint-disable-next-line react/exhaustive-deps -- the start is a one-off per page load, not a reaction to ssoSignIn changing
+    // oxlint-disable-next-line react/exhaustive-deps -- the start is a one-off per page load, not a reaction to ssoSignIn changing
   }, [autoRedirect, redirecting])
 
   /* Both providers leave for the IdP and come back with a session (or an
@@ -319,10 +346,10 @@ export function AuthPage({
   }
 
   function ssoSignIn() {
-    return providerSignIn('oidc', (opts) => authClient.signIn.oauth2({ providerId: 'oidc', ...opts }))
+    return socialSignIn('oidc')
   }
 
-  function socialSignIn(provider: 'google' | 'microsoft' | 'github' | 'apple') {
+  function socialSignIn(provider: DesktopSignInProvider) {
     return providerSignIn(provider, (opts) => authClient.signIn.social({ provider, ...opts }))
   }
 
@@ -431,7 +458,7 @@ export function AuthPage({
           <Button
             variant="link"
             size="sm"
-            className="p-1.5 text-[13px] font-normal text-ink-faint hover:text-ink"
+            className="p-1.5 text-body font-normal text-ink-faint hover:text-ink"
             onClick={() => {
               /* keep the rest of the query: an interrupted MCP connect or a
                  redirect_to must survive the switch to the card */
@@ -537,7 +564,7 @@ export function AuthPage({
                   {t(mode === 'signup' ? 'auth.signUpWith' : 'auth.signInWith', { provider: oidc.displayName ?? '' })}
                 </Button>
               )}
-              <div className="flex items-center gap-3 text-[11px] uppercase tracking-wide text-ink-faint">
+              <div className="flex items-center gap-3 text-caption uppercase tracking-wide text-ink-faint">
                 <span className="h-px flex-1 bg-line" />
                 {t('auth.or')}
                 <span className="h-px flex-1 bg-line" />
@@ -636,7 +663,7 @@ export function AuthPage({
           <Button
             variant="link"
             size="sm"
-            className="p-1.5 text-[13px] font-normal text-ink-faint hover:text-ink"
+            className="p-1.5 text-body font-normal text-ink-faint hover:text-ink"
             onClick={() => switchMode(mode === 'signin' ? 'signup' : 'signin')}
           >
             {t(mode === 'signin' ? 'auth.noAccountSignUp' : 'auth.haveAccountSignIn')}

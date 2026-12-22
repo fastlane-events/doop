@@ -143,6 +143,9 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     func tearDown() {
+        stopCameraAnimation()
+        relayout?.cancel()
+        model.saveCamera()
         drag = nil
         snapGuides = []
         snapGuideLayer.path = nil
@@ -160,8 +163,8 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         world.bounds = CGRect(origin: .zero, size: bounds.size)
         world.position = .zero
         chrome.frame = bounds
-        if !fitted, !model.pageFrames.isEmpty {
-            fit(model.pageFrames)
+        if !fitted, model.canvas != nil, displayedPageID == model.activePageID, !bounds.isEmpty {
+            fitOrLand(model.pageFrames)
             rerenderVisible()
         }
         applyTransform()
@@ -192,7 +195,10 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     func sync() {
         let current = model.pageFrames
         if displayedPageID != model.activePageID {
+            stopCameraAnimation()
             displayedPageID = model.activePageID
+            // Page entry handles the page switch's fit command once, before painting.
+            fitCommand = model.viewportCommand
             // A page change can arrive while dragging or while a render is queued.
             // End the old interaction before fitting or hit-testing the new page.
             drag = nil
@@ -216,7 +222,13 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
             applyTransform()
         }
         let ids = Set(current.map(\.id))
-        for (id, frame) in frames where !ids.contains(id) {
+        let previews = Set(current.lazy.filter(\.hasPreview).map(\.id))
+        // Replacing every placeholder with its preview can also empty the layer
+        // dictionary. That is not the first frame arriving on a blank page.
+        let firstFrames = frames.isEmpty && !current.isEmpty
+        // Retire the full document, tiles, bitmap and any queued paint when
+        // a frame leaves the HTML window. Keep an inexpensive geometry layer.
+        for (id, frame) in frames where !ids.contains(id) || previews.contains(id) != frame.hasPreview {
             frame.cancel()
             frame.layer.removeFromSuperlayer()
             labels[id]?.removeFromSuperlayer()
@@ -229,7 +241,9 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         }
         // Fit before creating layers so the first bitmaps are requested at the
         // fitted density, not at 1:1 for every frame on the board.
-        if (!fitted || frames.isEmpty), !current.isEmpty, bounds.width > 0 { fitOrLand(current) }
+        if model.canvas != nil, !bounds.isEmpty, !fitted || firstFrames {
+            fitOrLand(current)
+        }
         var added = false
         for frame in current {
             if let existing = frames[frame.id] {
@@ -459,6 +473,9 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     private var lod: CGFloat { zoom * UIScreen.main.scale }
 
     private func applyTransform() {
+        if fitted, let pageID = displayedPageID {
+            model.updateCamera(.init(pageID: pageID, zoom: zoom, offset: offset, size: bounds.size))
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         world.transform = CATransform3DConcat(CATransform3DMakeScale(zoom, zoom, 1), CATransform3DMakeTranslation(offset.x, offset.y, 0))
@@ -501,7 +518,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     var frameCount: Int { frames.count }
     var frameRects: [CGRect] { frames.values.map(\.rect) }
     var boardBounds: CGRect { frames.values.map(\.rect).reduce(CGRect.null) { $0.union($1) } }
-    var allFramesPainted: Bool { !frames.isEmpty && frames.values.allSatisfy { $0.layer.contents != nil } }
+    var allFramesPainted: Bool { !frames.isEmpty && frames.values.allSatisfy { $0.bitmap.contents != nil } }
     var renderCount: Int { frames.values.reduce(0) { $0 + $1.renders } }
     var liveDocumentCount: Int { frames.values.filter(\.hasDocument).count }
     func frameName(at rect: CGRect) -> String? { frames.values.first { $0.rect == rect }?.name }
@@ -509,7 +526,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     func describe(_ rect: CGRect) -> String {
         let m = world.transform
         let frame = frames.values.first { $0.rect == rect }
-        let contents = (frame?.layer.contents as! CGImage?).map { "\($0.width)x\($0.height)" } ?? "none"
+        let contents = (frame?.bitmap.contents as! CGImage?).map { "\($0.width)x\($0.height)" } ?? "none"
         let screen = CGRect(origin: toScreen(rect.origin), size: CGSize(width: rect.width * zoom, height: rect.height * zoom))
         return String(format: "zoom %.3f offset (%.0f, %.0f) world m11 %.3f m41 %.0f m42 %.0f bounds %.0fx%.0f target on screen (%.0f, %.0f, %.0f, %.0f) bitmap %@ layerFrame (%.0f, %.0f, %.0f, %.0f)",
                       zoom, offset.x, offset.y, m.m11, m.m41, m.m42, bounds.width, bounds.height, screen.minX, screen.minY, screen.width, screen.height, contents,
@@ -608,6 +625,8 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     /// half-screen margin keep only a small one; frames that are tiny on
     /// screen and idle release their engine document until needed again.
     private func rerenderVisible() {
+        model.saveCamera()
+        model.showViewport(page: model.activePageID, rect: toWorldRect(bounds))
         let visible = toWorldRect(bounds.insetBy(dx: -bounds.width / 2, dy: -bounds.height / 2))
         let viewport = toWorldRect(bounds)
         #if DEBUG
@@ -679,9 +698,11 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
             guidePath.addLine(to: toScreen(end))
         }
         snapGuideLayer.path = snapGuides.isEmpty ? nil : guidePath.cgPath
+        var anchor: CGPoint?
         if let draft = model.commentDraft {
             draftPin.layer.isHidden = false
             draftPin.place(at: toScreen(draft.world))
+            anchor = toScreen(draft.world)
         } else {
             draftPin.layer.isHidden = true
         }
@@ -690,9 +711,17 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
             if let point = pinPoint(root) {
                 pin.layer.isHidden = false
                 pin.place(at: toScreen(point))
+                if root.id == model.focusedCommentID { anchor = toScreen(point) }
             } else {
                 pin.layer.isHidden = true
             }
+        }
+        // The card beside the pin is SwiftUI, laid out in window coordinates. A thread
+        // with no pin here (resolved, its element gone) still opens, docked by the composer.
+        if let anchor {
+            model.commentAnchor.move(to: .at(convert(anchor, to: nil)))
+        } else {
+            model.commentAnchor.move(to: model.commentDraft == nil && model.focusedCommentID != nil ? .pinless : nil)
         }
         for person in model.pagePresences {
             guard let cursor = cursors[person.clientId], let point = person.cursor else { continue }
@@ -859,11 +888,19 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         animateCamera(zoom: target.zoom, offset: target.offset, pivot: CGPoint(x: viewport.midX, y: viewport.midY))
     }
 
-    /// A page shown fresh: land on the frame an agent's pill asked for, else fit the page.
+    /// A requested frame wins over a page's saved camera. An explicit Fit always fits.
     /// Landing directly avoids a fit of the whole page followed by a glide to the frame.
     private func fitOrLand(_ current: [DesignFrame]) {
         guard let id = model.flyToFrameID, let frame = current.first(where: { $0.id == id }), bounds.width > 0 else {
-            fit(current)
+            if !fitted, let saved = model.savedCamera {
+                fitted = true
+                zoom = max(Self.minZoom, min(Self.maxZoom, saved.zoom))
+                offset = saved.offset(in: bounds.size)
+                restOnPixels()
+                applyTransform()
+            } else {
+                fit(current)
+            }
             return
         }
         fitted = true
@@ -986,7 +1023,13 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
             if let drag, let frame = frames[drag.id] {
                 let target = frame.rect.origin
                 if gesture.state == .ended, hypot(translation.x, translation.y) > 3 {
-                    Task { await model.moveFrame(drag.id, x: target.x, y: target.y) }
+                    // A refused move (editing disabled mid-drag, connection lost) puts the frame back.
+                    let origin = drag.origin
+                    Task { [weak self] in
+                        guard let self, !(await self.model.moveFrame(drag.id, x: target.x, y: target.y)) else { return }
+                        self.frames[drag.id]?.move(to: origin)
+                        self.drawChrome()
+                    }
                 } else {
                     frame.move(to: drag.origin)
                 }
@@ -1074,6 +1117,8 @@ private final class FrameLayer {
     private var lastAnimationStep: Double = -1
     /// Animation clock of the last paint, so a static re-paint keeps the pose.
     private var animationTime: Double = 0
+    private let backdrop = CALayer()
+    let bitmap = CALayer()
     private let tile = CALayer()
     private var tileRegion: CGRect?
     private var tileDensity: CGFloat = 0
@@ -1116,7 +1161,10 @@ private final class FrameLayer {
     var documentID: Int { documentIDValue }
     var hasDocument: Bool { document != nil }
 
+    let hasPreview: Bool
+
     init(frame: DesignFrame, baseURL: URL) {
+        hasPreview = frame.hasPreview
         id = frame.id
         rect = CGRect(x: frame.x, y: frame.y, width: frame.width, height: frame.height)
         name = frame.name
@@ -1126,14 +1174,16 @@ private final class FrameLayer {
         self.baseURL = baseURL
         layer.anchorPoint = .zero
         layer.frame = rect
-        layer.backgroundColor = UIColor.white.cgColor
+        backdrop.backgroundColor = UIColor.white.cgColor
+        layer.addSublayer(backdrop)
+        layer.addSublayer(bitmap)
         layer.shadowColor = UIColor.black.cgColor
-        layer.shadowOpacity = 0.12
+        updateBackdrop(for: frame)
         layer.shadowRadius = 6
         layer.shadowOffset = CGSize(width: 0, height: 2)
-        layer.contentsGravity = .resize
-        layer.magnificationFilter = .linear
-        layer.minificationFilter = .trilinear
+        bitmap.contentsGravity = .resize
+        bitmap.magnificationFilter = .linear
+        bitmap.minificationFilter = .trilinear
         tile.anchorPoint = .zero
         tile.contentsGravity = .resize
         tile.magnificationFilter = .linear
@@ -1146,13 +1196,13 @@ private final class FrameLayer {
     /// Parse the document on the engine queue if we do not have one. A parse
     /// already in flight is left alone; the latest density is applied when it lands.
     private func ensureDocument() {
-        guard document == nil, !creating else { return }
+        guard hasPreview, document == nil, !creating else { return }
         creating = true
         let size = rect.size, html = html, scale = Float(clamp(targetScale)), baseURL = baseURL
         generation += 1
         let expected = generation
         BlitzDocument.queue.async { [weak self] in
-            let document = BlitzDocument(html: html, baseURL: baseURL, width: size.width, height: size.height, scale: scale)
+            let document = BlitzDocument(html: html, baseURL: baseURL, width: size.width, height: size.height, scale: scale, transparent: true)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.creating = false
@@ -1204,6 +1254,7 @@ private final class FrameLayer {
         }
         if frame.html != html {
             html = frame.html
+            updateBackdrop(for: frame)
             lastChange = CACurrentMediaTime()
             tileDirty = true
             if let region = tileRegion { let density = tileDensity; DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in guard let self else { return }; self.requestTile(region: region, density: density, time: self.animationTime) } }
@@ -1249,7 +1300,38 @@ private final class FrameLayer {
         }
         CATransaction.begin(); CATransaction.setDisableActions(true)
         layer.frame = frame
+        if bitmap.frame != layer.bounds {
+            bitmap.frame = layer.bounds
+            updateTileMask()
+        }
+        let inset = pixelDensity > 0 ? 1 / pixelDensity : 0
+        backdrop.frame = layer.bounds.width > 2 * inset && layer.bounds.height > 2 * inset
+            ? layer.bounds.insetBy(dx: inset, dy: inset) : .zero
         CATransaction.commit()
+    }
+
+    /// Match FrameView on web. Standalone artwork sits directly on the canvas.
+    /// Only regular artboards get the inset white backing and a shadow.
+    private func updateBackdrop(for frame: DesignFrame) {
+        let standalone = frame.isCanvasElement
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        backdrop.isHidden = standalone
+        layer.shadowOpacity = standalone ? 0 : 0.12
+        CATransaction.commit()
+    }
+
+    /// A high resolution tile replaces the same part of the base bitmap.
+    /// Stacking both would double the opacity of translucent artwork.
+    private func updateTileMask() {
+        guard let region = tileRegion else { bitmap.mask = nil; return }
+        let mask = (bitmap.mask as? CAShapeLayer) ?? CAShapeLayer()
+        mask.frame = bitmap.bounds
+        mask.fillRule = .evenOdd
+        let path = CGMutablePath()
+        path.addRect(bitmap.bounds)
+        path.addRect(region)
+        mask.path = path
+        bitmap.mask = mask
     }
 
     /// Choose the bitmap density for the current camera and start a render
@@ -1268,7 +1350,7 @@ private final class FrameLayer {
         #endif
         sleepTimer?.cancel()
         _ = screenWidth
-        if !visible, !selected, layer.contents != nil, abs(targetScale - currentScale) < 0.01, !dirty {
+        if !visible, !selected, bitmap.contents != nil, abs(targetScale - currentScale) < 0.01, !dirty {
             // Tiny or off screen with a good enough bitmap: let the document go after a while.
             let work = DispatchWorkItem { [weak self] in self?.sleepIfIdle() }
             sleepTimer = work
@@ -1368,8 +1450,11 @@ private final class FrameLayer {
                     tile.frame = region
                     tile.contents = image
                     tile.isHidden = false
+                    if self.tileRegion != region {
+                        self.tileRegion = region
+                        self.updateTileMask()
+                    }
                     CATransaction.commit()
-                    self.tileRegion = region
                     self.tileDensity = density
                 }
                 // Only a playback step (painted at the current time) can tell that the
@@ -1395,6 +1480,7 @@ private final class FrameLayer {
         guard tileRegion != nil else { return }
         tileRegion = nil
         CATransaction.begin(); CATransaction.setDisableActions(true)
+        updateTileMask()
         tile.isHidden = true
         tile.contents = nil
         CATransaction.commit()
@@ -1433,7 +1519,7 @@ private final class FrameLayer {
                     }
                     #endif
                     CATransaction.begin(); CATransaction.setDisableActions(true)
-                    self.layer.contents = image
+                    self.bitmap.contents = image
                     CATransaction.commit()
                 }
                 // The tile over this bitmap was painted from an older document state
@@ -1770,7 +1856,7 @@ private final class CommentPin {
     }
 }
 
-/// A person's colour by name, as the web's `colorFor` (shared/types.ts) picks it from `CURSOR_PALETTE`.
+/// A person's color by name, as the web's `colorFor` (shared/types.ts) picks it from `CURSOR_PALETTE`.
 func commentAuthorColor(_ name: String) -> UIColor {
     let palette: [UInt32] = [0x2743EE, 0x0E9F6E, 0x8B5CF6, 0xD0341F, 0xC77800, 0xD62A7E, 0x0E8A8A, 0x8E2E5C]
     var h: UInt32 = 0

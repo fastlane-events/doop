@@ -8,7 +8,10 @@
 
 import { AGENT_ROLES } from '../shared/agents.ts'
 import type { GuidelineDoc } from '../shared/types.ts'
+import { FREE_UPLOAD_BYTES, PRO_UPLOAD_BYTES } from '../shared/billing.ts'
 import { MAX_DECISION_CHARS } from '../shared/designDecisions.ts'
+
+export const IMAGE_UPLOAD_LIMITS = `max ${FREE_UPLOAD_BYTES / 1024 / 1024} MB on Free, ${PRO_UPLOAD_BYTES / 1024 / 1024} MB on Pro`
 
 export const GUIDE_TOPICS = [
   'doop-instructions',
@@ -19,6 +22,7 @@ export const GUIDE_TOPICS = [
   'comments-and-agents',
   'export',
   'imported-frames',
+  'print',
 ] as const
 
 export type GuideTopic = (typeof GUIDE_TOPICS)[number]
@@ -33,6 +37,7 @@ export const GUIDE_TOPIC_SUMMARIES: Record<GuideTopic, string> = {
   'comments-and-agents': "comment threads, and the built-in Doop Agent's roles",
   export: 'images and PDF of a frame or one element',
   'imported-frames': 'frames imported from a GitHub repo or synced from a live app',
+  print: 'flyers, posters and anything printed: paper sizes, bleed, export ink mappings, the print PDF',
 }
 
 /** The check a frame-writing tool's description asks for, at the moment the HTML is written:
@@ -44,7 +49,7 @@ export const COMPOSE_CHECK =
  *  before its screens, said first so it is not buried under streaming and images. */
 export const SYSTEM_FIRST = `Set up the system, then compose. Work the way a designer sets up a Figma file:
 
-1. **Tokens first.** The brief's colours, type, radii and spacing become the canvas's tokens
+1. **Tokens first.** The brief's colors, type, radii and spacing become the canvas's tokens
    (create_tokens) before the first frame; frames use them as var(--…).
 2. **A component system before screens.** Sketch the few primitives a product like this is
    built from (a Button with its variants, inputs, a tag or badge) and the patterns it leans on
@@ -55,7 +60,7 @@ export const SYSTEM_FIRST = `Set up the system, then compose. Work the way a des
    wrappers, the page grid) stays plain HTML. Ask what a designer would put on the
    Components page.
 3. **Themes are tokens.** Dark mode, or any other theme, is set_token_themes and
-   data-doop-theme on the frame, never a copied frame with its colours changed.
+   data-doop-theme on the frame, never a copied frame with its colors changed.
 
 On a canvas that already has tokens and components, use them: get_canvas lists both.`
 
@@ -100,7 +105,7 @@ brief. It is part of the deliverable, not private scratch work:
    you are aiming for, in the words the catalog is tagged with — "saas landing page,
    editorial", "finance, dark minimal", "app, illustrative" — not the product noun on
    its own ("AI meeting notes" matches nothing useful). You SEE real, curated live
-   pages as thumbnails, each tagged with its style, colour, fonts and sections; read
+   pages as thumbnails, each tagged with its style, color, fonts and sections; read
    the palette off the thumbnail. Read them like a
    designer reads a moodboard: what carries the hero (product shot, type, illustration,
    photography), how the ground and the one accent are disciplined, how much work the
@@ -132,10 +137,10 @@ brief. It is part of the deliverable, not private scratch work:
    rationale to squeeze several decisions into one call.
 
 Skip the brief only when the canvas already dictates the style — tokens (get_tokens),
-established frames, style guides or pinned references — or when the human handed you a
+established frames or style guides — or when the human handed you a
 complete design system. Then those are the brief; follow them, and if a value you need
 has no token yet, add one with create_tokens rather than writing it into a frame. Frames
-with no tokens behind them are a brief too: get_canvas's existingStyle lists the colours
+with no tokens behind them are a brief too: get_canvas's existingStyle lists the colors
 and fonts they share, so create those as tokens before your first new frame instead of
 copying hex values from page to page. Leave the existing frames as they are unless asked,
 and offer to move them onto the tokens when you finish.`
@@ -150,18 +155,42 @@ only run in the player):
 
 - data-doop-on: click | hover | press (while held) | delay:<ms> (after the screen shows; on any
   element, e.g. <body>) | key:<Key> (KeyboardEvent.key: ArrowRight, Escape, Enter, Space).
-- data-doop-action: navigate:<frameId> | back | overlay:<frameId> (opens that frame as a modal
-  over a scrim) | close-overlay | scroll-to:<css selector> | url:<https url> (new tab).
+- data-doop-action: navigate:<frameId> | back | overlay:<frameId> (opens that frame over the
+  screen; a centred modal over a scrim by default) | swap-overlay:<frameId> (replaces the top
+  overlay with that frame instead of stacking another) | close-overlay | scroll-to:<css selector> |
+  url:<https url> (new tab).
+- Overlay settings, on an element whose action is overlay: or swap-overlay: (each optional):
+  data-doop-overlay-position: center (default) | top-left | top-center | top-right | bottom-left |
+  bottom-center | bottom-right (against that edge of the screen) | anchor (next to the trigger:
+  the overlay's top-left at the trigger's top-left plus the offset, free to run past the screen).
+  data-doop-overlay-offset="x,y": design px from the trigger's top-left, anchor only (default 0,0).
+  data-doop-overlay-close-outside="false": a click outside no longer closes it (default true).
+  data-doop-overlay-backdrop="true" | "false": the dimmed scrim behind it (default on for center,
+  off for every other position). In data-doop-interactions the keys are position, offset ("x,y"),
+  closeOutside and backdrop (true / false).
 - data-doop-transition: instant (default) | dissolve | slide-left | slide-right | slide-up |
   slide-down | push-left | push-right; data-doop-duration in ms (default 300).
 - Several interactions on one element: data-doop-interactions='[{"on":"click","action":
   "navigate:abc"},{"on":"key:Escape","action":"back"}]' instead of the single attributes.
 - Wire screens only with these attributes: the player does not follow href links or script click
   handlers between frames.
+- Put shared interactions on the main. Use a named slot for content with its own actions.
+- Menus, dropdowns, popovers and tooltips are overlays, never in-frame scripts that show and hide
+  hidden elements. A dropdown recipe: draw the menu as its own small frame, sized to the menu
+  itself; on the trigger put data-doop-on="click" data-doop-action="overlay:<menuFrameId>"
+  data-doop-overlay-position="anchor" data-doop-overlay-offset="0,<trigger height + 4>" (just
+  below it; close-outside is already on and the backdrop off). Each menu item then uses
+  swap-overlay:<frameId> (another menu or panel in its place), overlay:<frameId> (e.g. a centred
+  modal, which keeps its backdrop), navigate:<frameId> or close-overlay.
+- Escape in the player closes an open overlay, else runs the screen's key:Escape, else exits. A
+  screen's own script that handles Escape (a combobox or date picker closing on it) should call
+  event.preventDefault(): the player then leaves that key press alone.
 - Use real frame ids from the canvas, never invented ones. Size overlay frames to the modal itself, not the page.
 - set_prototype_start picks the frame the flow starts on; get_prototype lists every interaction
-  and flags targets that do not exist — call it after wiring and fix what it flags. The player
-  lives at /c/<canvasId>/proto (append ?frame=<id> to open on a specific screen).`
+  and flags missing targets. After wiring, fix any problems and share the prototype_url returned
+  by set_prototype_start or listed on the chosen page in get_prototype. A ?page=<id> link follows
+  that page's flow start. Bare /c/<canvasId>/proto opens the first page. Use ?frame=<id> to link
+  directly to a screen.`
 
 /** How to use components — shared by the MCP guide and the resident agents' system prompt. */
 /** Where a frame's CSS goes. People edit a frame element by element, and the
@@ -171,7 +200,7 @@ export const FRAME_STYLES = `- Style an element on the element itself: style="�
   editor, which reads and writes that attribute, so a style written there is one they can change,
   move and copy without surprises. A stylesheet rule can outrank their edit, or stop matching the
   moment they group or reorder layers.
-- Colours, fonts, sizes, radii and spacing come from the canvas's design tokens (get_tokens) as
+- Colors, fonts, sizes, radii and spacing come from the canvas's design tokens (get_tokens) as
   var(--name), in a style attribute or a rule alike. Never declare your own palette on :root or
   redefine a token in a frame: Doop writes the values a frame names into it, and a local copy stops
   following the canvas. If a value you need has no token, add it with create_tokens instead of
@@ -247,9 +276,9 @@ needs a reusable piece the system lacks, add it, then use it.
 - Write a reusable piece as a component the first time, not after the third copy. Adding to a
   canvas whose pages already repeat a block: make the block a component from one existing copy
   (create_component with its frame_id and element) and use it in
-  what you add, rather than writing it out again. Turning the other copies into instances means
-  replacing each with <doop-use> in edit_frame_html; that rewrites the existing pages, so do it
-  when the human asked for that clean-up, and otherwise offer it when you finish.
+  what you add, rather than writing it out again. The other copies stay plain markup: replacing
+  them with <doop-use> (edit_frame_html) rewrites the existing pages, so do it when the human
+  asked for that clean-up, and otherwise offer it when you finish.
 - Components nest, and every rule here applies inside a main too. A main's markup can hold
   <doop-use>, and a change to the inner component reaches every main that uses it and every
   instance of those. A NavItem written out by hand nine times inside a Sidebar is the same mistake
@@ -280,16 +309,59 @@ needs a reusable piece the system lacks, add it, then use it.
 - Vary with props, not copies. An enum prop sets data-<name> on the root, so a variant is plain
   CSS: .btn[data-tone="ghost"] { … }. Hover and focus are ordinary CSS too. You do not need a
   component per state, or per size.
-- For one instance that must differ: use update_instances, or just edit it; edits inside an instance
-  are captured as overrides on that element alone and survive every later change to the main. Do
-  not detach to make a small change.
+- Use declared props for bound content and slots for replaceable regions. Edit unbound text and local
+  styles by stable part key, including the root key from get_component. Edit the main for shared changes.
+  Detach only when the user wants independent structure. Keep unrelated overrides intact.
+- To change one label, link, image, variant or boolean, pass inspect_instances={} to the frame reader to list instance IDs.
+  For a nested instance, use its own instance_id. The parent_instance_id and part locate it in the containing instance.
+  For deeper keyed children, keep the entire binding including parent.through. It identifies each intermediate component.
+  Children placed in a slot also report slot_name. Several children can share a slot, each with its own instance_id.
+  If that child was swapped, the binding edits the replacement. Resetting a property keeps the swap.
+  When property_edits is enabled, read inspect_instances={"instance_id":"abc123","property":"label"}.
+  Pass that binding unchanged to update_instances with one entry
+  {"instance_id":"abc123","property_edit":{"binding":<binding>,"next":"Subscribe"}}.
+  Use a declared option for a variant and "true" or "false" for a boolean. An empty string pins
+  a blank label or URL. Use null to inherit again. Retry a pending save with the
+  same request. On conflict, reread the instance and check the user's intent before continuing.
+- To edit several fields atomically, inspect each field, then pass up to 20 entries to update_instances
+  in the same frame. Use one guarded action per field. Several fields may belong to one instance. Keep ordinary changes and detachments separate.
+  Do not reset an ancestor while editing its descendants. Retry with the exact entries in order.
+  A conflict rejects the whole batch. Read the instances again before making a new decision.
+- For a plain text slot on an outer instance, read inspect_instances={"instance_id":"abc123","slot":"note"}.
+  Send {"instance_id":"abc123","slot_edit":{"binding":<binding>,"next":"New note"}} alone to update_instances.
+  Use the returned fallback as next to restore inheritance. Leave slots containing markup or children intact.
+- For an independent style use inspect_instances={"instance_id":"abc123","part":"hint","field":{"style":"color"}}.
+  For unbound leaf text use "field":"text". Send {"instance_id":"abc123","part_edit":{"binding":<binding>,
+  "next":{"kind":"literal","value":"red"}}}. Use {"kind":"inherit"} to reset just that field.
+  For a nested swap inspect the keyed child's instance_id with swap_to set to a component ID. Check
+  overrides_json before sending the binding as child_swap. The replacement starts with its defaults.
+- To reset one element's custom text and style, pass inspect_instances={"instance_id":"abc123","part":"hint"}
+  using the key from get_component. Send {"instance_id":"abc123","part_reset":<binding>} alone to update_instances.
+  This leaves other parts and declared properties unchanged. Retry using the same binding.
+- For rich content read inspect_instances={"instance_id":"abc123","edit_overrides":true} on the outer instance.
+  Use the returned slot part key, e.g. {"instance_id":"abc123","override_edit":{"binding":<binding>,"parts":{"message":{"slot":"<b>New</b>"}}}}.
+  Send it alone to update_instances. A slot fill replaces its contents including placed children.
+  Use null for that part to restore the default fill. Keep the original request for retries.
+- To detach an outer instance, inspect_instances={"instance_id":"abc123","detach_instance":true}.
+  Send {"instance_id":"abc123","instance_detach":<binding>} alone to update_instances.
+  Its children stay linked. Retry with the same binding after a lost reply. Read the frame again after a change.
+- To reset an outer instance with slots, inspect_instances={"instance_id":"abc123","reset_slot_owner":true}.
+  Check the listed slots and their contents. Reset clears all fills, placed children and other assignments.
+  Send {"instance_id":"abc123","slot_owner_reset":<binding>} alone to update_instances.
+  Retry with the same binding after a lost reply. A changed frame requires a new inspection.
+- To clear an instance and its nested edits, read inspect_instances={"instance_id":"abc123","reset_instance":true}.
+  Check overrides_json, then send {"instance_id":"abc123","instance_reset":<binding>} alone to update_instances.
+  This keeps the instance in its parent, including a swap chosen by the parent. It excludes instances that own slots.
+  Retry with the same binding. If the assignments have changed, read the instance again before resetting it.
 - To change them all, call update_component with find + replace, and read the impact it reports.
   Approved frames keep their sign-off: following a component is not an edit. Never edit each
   instance by hand.
 - After changing a component, use get_component_preview to check the appearance you edited. Omit props
   for the default, or pass e.g. {"tone": ["solid", "ghost"]} to compare two tones at the default size.
 - Keep data-doop-part, data-doop-prop, data-doop-if and data-doop-slot when editing a main: part
-  keys are how overrides stay attached.
+  keys are how overrides stay attached, and data-doop-prop is what fills a text, image or link prop
+  (data-doop-if only shows or hides). Props create inferred are written as data-doop-prop: read the
+  template with get_component before a rewrite.
 - update_component returns before the instances have followed: they are rewritten in the
   background, and its result says how many frames are queued. get_frame and get_frame_screenshot
   wait a moment for that.
@@ -416,16 +488,19 @@ Viewers watch designs assemble live. Stream with append_frame_html:
 
 ## Frames and HTML
 
-- Human sign-off: get_canvas and get_frame expose approvalStatus (draft, ready_for_dev,
-  needs_review) and approval attribution. Filter get_canvas with approval_status="ready_for_dev"
-  to find approved screens, then re-read get_frame before implementing. HTML and size edits
-  move a ready_for_dev frame to needs_review, which requires another human approval. Renames,
+- Frame statuses and sign-off: every frame is in one of the statuses its workspace defines
+  (get_canvas lists them as frameStatuses), each in a fixed category: draft, review, approved
+  (signed off, OK to build) and done (implemented). get_canvas and get_frame give each frame's
+  status, statusCategory and who set it. Only approved and done are human sign-off: filter
+  get_canvas with status="approved" to find screens approved for implementation, then re-read
+  get_frame before implementing. HTML and size edits move a signed-off frame to the first
+  review status, which needs another human sign-off. Renames,
   moves (on its page or to another page), rotation, hiding and locking keep sign-off, and so
   do Doop's own rewrites: a token change restyling the frame, a component it uses changing,
   an element id stamped for a comment or link. Approval alone does not assign an
-  implementation job — follow the human's request. When a human asks you to mark a frame
-  ready for dev (or move it back to draft), set_frame_approval does it in their name; never
-  approve your own work unasked.
+  implementation job — follow the human's request. When a human asks you to move a frame to
+  a status (ready for review, approved, implemented, back to draft), set_frame_approval does
+  it in their name; never change a status, above all never approve your own work, unasked.
 - A frame renders a complete HTML document in a sandboxed iframe. <style> and <script>
   work. Hosted fonts: name a family get_canvas lists under \`webFonts\` in CSS and nothing
   more — Doop adds one <link data-doop-webfonts> for the families the frame uses (keep it,
@@ -450,7 +525,9 @@ ${FRAME_STYLES}
 - Pages: a canvas is a set of pages, each its own board, listed by get_canvas with every
   frame's pageId. Put one screen in a frame and a body of work on a page: a second product
   surface, a platform (web vs. mobile), a round of explorations. create_canvas_page adds one
-  and returns its id for create_frame's pageId; get_canvas with page_id reads one page;
+  and returns its id for create_frame's pageId. For large canvases, get_canvas with view="pages"
+  lists page IDs and counts. Use view="layout" for positions and sizes, query to find frames
+  by name across pages, or page_id to see one page. The full view includes the design system.
   set_canvas_pages renames, reorders or deletes pages, and update_canvas renames the canvas
   itself. A link to a page is /c/<canvas_id>?page=<page_id>.
 - Element links: /c/<canvas_id>?frame=<frame_id>&element=<element_id> points at the one
@@ -516,15 +593,9 @@ properties every frame uses, each with a value per theme (light, dark, …) wher
 - The same CSS repeated in several frames (a chip, a card, a pill) is a component, not a
   pasted <style> block (see Components).
 
-## Memory references — the look to match
+## Design decisions
 
-Humans can pin frames to the canvas's Memory as style references: "more designs
-like this one". get_canvas lists them (id, title, size). When a reference exists
-and is relevant to your task, call get_reference for its full HTML and match its
-palette, typography, spacing and overall look — it is the ground truth for the
-canvas's style, alongside the style guides.
-
-Memory also learns from feedback. Feedback given inside Doop is captured
+Memory learns from feedback. Feedback given inside Doop is captured
 automatically once addressed — but feedback your human gives YOU in
 conversation is invisible to the canvas unless you report it. After you
 address design feedback from your own chat ("rounder corners", "more white
@@ -679,7 +750,7 @@ any public image URL. Source images in this order:
     center" for a product screenshot on top. Then treat it like a library background:
     object-fit: cover, a legibility scrim over the copy zone, and the headline in the
     space you asked for. Monochrome or duotone scenes read as brand rather than stock.
-- **Your own file — upload_asset** (png/jpg/webp/gif/svg, max 5 MB), with the
+- **Your own file — upload_asset** (png/jpg/webp/avif/gif/svg, ${IMAGE_UPLOAD_LIMITS}), with the
   canvas_id it belongs to and ONE input, chosen by where the file lives:
   - Remote (it has a public URL): pass source_url — the server fetches it directly.
   - Local (a file on your machine): pass local_file=true. You get a one-time upload URL
@@ -694,7 +765,7 @@ any public image URL. Source images in this order:
   grids, value rows — needs a visual anchor per item: an icon (search_icons), a big
   number, or a mono label. Naked text lists read as drafts. Pick ONE anchor style per
   section and never use emoji or Unicode symbols (✕ □ ▸ ⟶ ↗) as icons: they draw from
-  whatever fonts the viewer has, so they show up as empty boxes or colour emoji in
+  whatever fonts the viewer has, so they show up as empty boxes or color emoji in
   screenshots and exports — use search_icons or an inline SVG. Logos: always real marks
   from search_logos — integrations, platforms, payment methods, and the customer walls
   and testimonial cards too. Pick real brands the product's audience would recognize; invented quotes
@@ -732,7 +803,7 @@ commit to directions, then deliver a choice:
   "Direction B — further out": same product, same real copy and facts, but freer —
   reinterpret the palette and push the aesthetic somewhere genuinely different.
   Direction B must NOT be invented from vibes: retrieve category inspiration with
-  search_inspiration (live exemplars with their style, colour and fonts), pick ONE
+  search_inspiration (live exemplars with their style, color and fonts), pick ONE
   exemplar and follow it, and name it in the redesign doc so the direction is traceable.
 - Deliver TWO new frames side by side, named "<source> — A (on-brand)" and
   "<source> — B (departure)", each executing its direction precisely; screenshot both.
@@ -838,6 +909,46 @@ again, delete the frame, then on that page in the app run window.doopSync.captur
 browser console (a plain revisit sends nothing). Content marked data-doop-mask arrives
 masked and data-doop-sync-ignore never arrives. Design changes in a separate frame.
 `,
+  print: `# Print — flyers, posters, cards
+
+A design for print is a frame at its paper size plus the bleed, CMYK colors, and a print PDF.
+
+## The frame
+
+- Size it as the paper plus 3 mm bleed on every side, in CSS px: the paper rounded up to whole
+  px (1 mm = 3.7795 px) plus 12 px of bleed each side. A4 818x1147, A5 584x818, A6 421x584,
+  DL 399x818, US Letter 840x1080 (landscape swaps them). People pick these from the template
+  button in the Layout header; the canvas then shows the trim line (magenta) 12 px in from the
+  frame's edge and the safe line (cyan) at 24 px.
+- Backgrounds and full-bleed images run to the frame's edge, past the trim: that is the bleed
+  and it is cut off. Keep text, logos and anything that must survive the cut inside the safe
+  line, at least 24 px from the frame's edge.
+- No viewport units and no layout that depends on a browser window: the page is the frame.
+- Type for print: body 9-11 pt is 12-15 px; nothing under 6 pt (8 px); hairlines at least 0.5 px.
+
+## Color
+
+- Design with screen colors. Set exact process inks in Export → Print PDF (CMYK) → Colors.
+  Leave the ink fields empty to convert through the selected ICC profile. Pure black defaults to K only.
+- For an agent export, pass print_colors to export_frame, for example
+  [{ hex: "#e4002b", cmyk: { c: 0, m: 100, y: 80, k: 0 } }]. The dialog saves mappings
+  on the canvas. An agent can override them for one PDF. Use the printer's supplied ink values.
+- Preflight flags mapped colors above 300% total ink when used in the PDF.
+
+## Images
+
+- An image prints sharp at 300 ppi: its pixels ÷ (its width in px ÷ 96). A full-width A4 photo
+  needs about 2,500 px across. search_images photos are fetched at three times their size for
+  print, which covers most layouts; logos should be vector (SVG).
+
+## The PDF
+
+- export_frame with format "print-pdf" returns a PDF/X-4 in CMYK with TrimBox and BleedBox and
+  crop marks; bleed_mm, crop_marks and pdfx ("x1a" for printers that ask for PDF/X-1a) adjust
+  it, and profile picks the printer's CMYK profile (the result names the one used). Pass frame_ids for
+  front and back as one PDF. Its preflight list names images below
+  print resolution and swatches with too much ink: fix them before your human sends it off.
+`,
 }
 
 /** One topic's text; the main guide takes the integrations this server has as a closing section. */
@@ -851,7 +962,7 @@ export function guideFor(topic: GuideTopic, integrationLines: readonly string[] 
 export interface RuleSource {
   /** e.g. 'instance', 'workspace "Acme"' */
   label: string
-  docs: GuidelineDoc[]
+  docs: readonly GuidelineDoc[]
 }
 
 /** Each `instructions` doc in full under its own heading. */

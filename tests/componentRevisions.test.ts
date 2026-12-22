@@ -13,21 +13,18 @@ import type { Canvas } from '../shared/types.ts'
 const database = vi.hoisted(() => ({ client: undefined as unknown as PGlite }))
 
 vi.mock('../server/db/index.ts', async () => {
-  const { PGlite } = await import('@electric-sql/pglite')
+  const { migratedPglite } = await import('./support/pgliteSnapshot.ts')
   const { drizzle } = await import('drizzle-orm/pglite')
-  const { migrate } = await import('drizzle-orm/pglite/migrator')
-  const { fileURLToPath } = await import('node:url')
   const schema = await import('../server/db/schema.ts')
-  const client = new PGlite()
-  const db = drizzle(client, { schema })
-  await migrate(db, { migrationsFolder: fileURLToPath(new URL('../server/db/migrations', import.meta.url)) })
+  const client = await migratedPglite()
   database.client = client
-  return { db }
+  return { db: drizzle(client, { schema }) }
 })
 
 const persist = await import('../server/db/persist.ts')
 const { bumpRevision } = await import('../server/components.ts')
-const { renameInComponents } = await import('../server/tokenRenames.ts')
+const { renameInComponents } = await import('../shared/tokenCommands.ts')
+const { store } = await import('../server/store.ts')
 
 const def = (patch: Partial<ComponentDef> = {}): ComponentDef => ({
   id: 'cmp-1',
@@ -79,14 +76,22 @@ async function revisions(canvasId: string, componentId = 'cmp-1'): Promise<Store
   return result.rows
 }
 
-async function save(canvasId: string, component: ComponentDef) {
-  persist.saveComponent(canvasId, component)
+async function save(canvasId: string, component: ComponentDef, historyWhole = true) {
+  persist.saveComponent(canvasId, component, historyWhole)
   await persist.pendingComponentWrites()
 }
 
+/** The canvas as a boot and then an open of it leave it (store.open): without its revisions. */
+async function booted(canvasId: string): Promise<Canvas | undefined> {
+  await persist.hydrate()
+  return persist.readCanvas(canvasId)
+}
+
+/** A canvas's components as a boot and then a read of its revisions leave them (store.loadRevisions). */
 async function loaded(canvasId: string): Promise<ComponentDef[]> {
-  const { canvases } = await persist.hydrate()
-  return canvases.find((candidate) => candidate.id === canvasId)?.components ?? []
+  const defs = (await booted(canvasId))?.components ?? []
+  const read = await persist.readComponentRevisions(canvasId)
+  return defs.map((component) => ({ ...component, history: read.get(component.id) ?? [] }))
 }
 
 let canvasId = ''
@@ -123,16 +128,14 @@ describe('component revisions', () => {
     await save(canvasId, first)
     const held = [first]
     /* the definitions a token store hands the rename, each save filed as the server files it */
-    renameInComponents(
-      held,
-      { kind: 'token', from: '--ink', to: '--text' },
-      (component) => bumpRevision(component, 'Grace'),
-      (component) => {
+    const tokenStore = {
+      components: () => held,
+      saveComponent: (component: ComponentDef) => {
         held.splice(0, 1, component)
-        persist.saveComponent(canvasId, component)
-        return component
+        persist.saveComponent(canvasId, component, true)
       },
-    )
+    }
+    renameInComponents(tokenStore, { kind: 'token', from: '--ink', to: '--text' }, 'Grace')
     await persist.pendingComponentWrites()
     expect((await revisions(canvasId)).map((row) => [row.rev, row.template])).toEqual([[1, first.template]])
     const [stored] = await loaded(canvasId)
@@ -175,14 +178,14 @@ describe('component revisions', () => {
     const first = def()
     const second = next(first)
     const third = next(second)
-    persist.saveComponent(canvasId, first)
-    persist.saveComponent(canvasId, second)
-    persist.saveComponent(canvasId, third)
+    persist.saveComponent(canvasId, first, true)
+    persist.saveComponent(canvasId, second, true)
+    persist.saveComponent(canvasId, third, true)
     await persist.pendingComponentWrites()
     expect((await revisions(canvasId)).map((row) => row.rev)).toEqual([1, 2])
   })
 
-  it('loads at boot as the history memory held', async () => {
+  it('reads back as the history memory held', async () => {
     let current = def()
     for (let step = 0; step < 3; step++) current = next(current)
     await save(canvasId, current)
@@ -195,6 +198,19 @@ describe('component revisions', () => {
     const after = await revisions(canvasId)
     expect(after.map((row) => row.rev)).toEqual([1, 2, 3, 4])
     expect(after.slice(0, 3)).toEqual(before)
+  })
+
+  it('files what a save adds before its canvas’s revisions are read, and leaves the rest', async () => {
+    let current = def()
+    for (let step = 0; step < 3; step++) current = next(current)
+    await save(canvasId, current)
+    /* a boot: the rows stay, and memory's history is empty until something reads them */
+    const [component] = (await booted(canvasId))?.components ?? []
+    expect(component!.history).toEqual([])
+    await save(canvasId, next(component!), false)
+    expect((await revisions(canvasId)).map((row) => row.rev)).toEqual([1, 2, 3, 4])
+    const [read] = await loaded(canvasId)
+    expect(read!.history.map((entry) => entry.rev)).toEqual([1, 2, 3, 4])
   })
 
   it('never writes over a revision already filed', async () => {
@@ -246,6 +262,41 @@ describe('component revisions', () => {
     persist.deleteCanvas(canvasId)
     await vi.waitFor(async () => expect(await revisions(canvasId)).toEqual([]))
     expect(await revisions(copyId)).toHaveLength(3)
+  })
+})
+
+describe('the store reading a canvas’s revisions when needed', () => {
+  it('reads them once for concurrent asks, keeps one added meanwhile, and reads them again after eviction', async () => {
+    let current = def()
+    for (let step = 0; step < 3; step++) current = next(current)
+    await save(canvasId, current)
+    /* a boot: the canvas in memory without its revisions */
+    const canvas = (await booted(canvasId))!
+    store.init([canvas])
+    const revs = () => store.getComponents(canvasId)[0]!.history.map((entry) => entry.rev)
+    expect(revs()).toEqual([])
+
+    const reading = store.loadRevisions(canvasId)
+    expect(store.loadRevisions(canvasId)).toBe(reading)
+    /* a save lands while the read is in flight, carrying only what it added */
+    const added = next(store.getComponents(canvasId)[0]!)
+    canvas.components![0] = added
+    await save(canvasId, added, false)
+    await reading
+    expect(revs()).toEqual([1, 2, 3, 4])
+    expect(store.revisionsGate(canvasId)).toBeUndefined()
+
+    /* not while a save of them has not landed: memory holds a revision the table lacks */
+    persist.saveComponent(canvasId, next(added), true)
+    store.evictIdle(0, Date.now() + 1)
+    expect(revs()).toEqual([1, 2, 3, 4])
+    await persist.pendingComponentWrites()
+
+    /* left alone, they go; asked again, they come back from the table */
+    store.evictIdle(0, Date.now() + 1)
+    expect(revs()).toEqual([])
+    await store.revisionsGate(canvasId)
+    expect(revs()).toEqual([1, 2, 3, 4])
   })
 })
 

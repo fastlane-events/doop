@@ -1,15 +1,21 @@
+import { Piscina } from 'piscina'
+import { activityOf, saveActivity } from './support/activityLog.ts'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('../server/db/persist.ts', () => ({
+  canvasWritesPending: () => false,
+  forgetRevisionsFiled: () => {},
   saveCanvas: () => {},
   refreshAssetRefs: () => {},
   saveFrame: () => {},
-  saveActivity: () => {},
+  saveActivity: (...args: Parameters<typeof saveActivity>) => saveActivity(...args),
   saveFrameVersion: () => {},
   saveTask: () => {},
   saveComponent: () => {},
+  saveToken: () => {},
   deleteComponent: () => {},
   frameWritePending: () => false,
+  componentWritePending: () => false,
 }))
 
 /* what a write landing while a frame is being prepared looks like: the hook runs inside the prepare */
@@ -27,7 +33,13 @@ vi.mock('../server/components.ts', async (original) => {
   }
 })
 
+import { restingHtml } from '../shared/frameRest.ts'
+import { wakingHtml } from '../shared/frameWake.ts'
+import { refreshResident, retainCompactRead } from '../server/compactResident.ts'
+import { residentDigest, residentSource, residentOverview } from '../server/frameHtml.ts'
+import { transaction } from '../server/journal.ts'
 import { store } from '../server/store.ts'
+import { onOperation } from '../server/workBudget.ts'
 import * as actions from '../server/actions.ts'
 import * as propagation from '../server/propagation.ts'
 import { blankComponent, prepareFrameHtml } from '../server/components.ts'
@@ -35,9 +47,10 @@ import { updateComponent } from '../server/componentActions.ts'
 import { withCanvasFaces } from '../server/canvasFaces.ts'
 import { composedHtml } from '../server/frameCompose.ts'
 import { referencesComponent } from '../server/components.ts'
-import { COMPONENT_ATTR, type ComponentDef } from '../shared/components.ts'
+import { type ComponentDef } from '../shared/components.ts'
 import type { Actor, Canvas } from '../shared/types.ts'
 import { stubEnv, unstubAllEnvs } from './envStub.ts'
+import { DOOP_ATTR } from '../shared/doopAttrs.ts'
 
 const actor = { name: 'Tester', kind: 'user', color: '#000', clientId: 'x' } as unknown as Actor
 
@@ -58,7 +71,7 @@ function library(pages: number) {
     buttonMain.id,
     {
       html: doc(
-        `<button class="btn" ${COMPONENT_ATTR}="${button.id}"><span data-doop-prop="label">Buy</span></button>`,
+        `<button class="btn" ${DOOP_ATTR.component}="${button.id}"><span data-doop-prop="label">Buy</span></button>`,
         '.btn { padding: 8px }',
       ),
     },
@@ -71,7 +84,7 @@ function library(pages: number) {
     cardMain.id,
     {
       html: doc(
-        `<div class="card" ${COMPONENT_ATTR}="${card.id}"><h2 data-doop-prop="title">Title</h2><doop-use component="Button" label="Inside"></doop-use></div>`,
+        `<div class="card" ${DOOP_ATTR.component}="${card.id}"><h2 data-doop-prop="title">Title</h2><doop-use component="Button" label="Inside"></doop-use></div>`,
         '.card { border: 1px solid }',
       ),
     },
@@ -155,6 +168,88 @@ afterEach(async () => {
 })
 
 describe('the propagation queue', () => {
+  it('uses ordinary propagation when an unchanged child reference gains a nested swap', async () => {
+    const { canvas, card, frames } = library(1)
+    await propagation.whenIdle()
+    const frame = frames[0]!
+    const defs = store.getComponents(canvas.id)
+    const stored = restingHtml(frame.html, defs)
+    retainCompactRead(frame, stored, frame.html, defs)
+    expect(residentSource(frame)).toBe(stored)
+    const old = current(canvas.id, card.id)
+    const template = old.template.replace(
+      '<doop-use ',
+      '<doop-use overrides="{&quot;icon&quot;:{&quot;swap&quot;:&quot;badge&quot;}}" ',
+    )
+    expect(template).not.toBe(old.template)
+    const changed = { ...old, template, rev: old.rev + 1, renderRev: old.rev + 1 }
+    expect(
+      refreshResident(
+        frame,
+        [card.id],
+        defs.map((d) => (d.id === card.id ? changed : d)),
+      ),
+    ).toBeUndefined()
+  })
+
+  it('invalidates resident references without expanding them, touching the row, or losing a rollback', async () => {
+    const { frameSummary } = await import('../server/canvasOverview.ts')
+    const { canvas, buttonMain, button, frames } = library(15)
+    await propagation.whenIdle()
+    const copies = frames.filter((_, i) => i % 3 === 1)
+    const entries = copies.map((frame) => {
+      const { updatedAt, html } = frame
+      const defs = store.getComponents(canvas.id)
+      const stored = restingHtml(html, defs)
+      retainCompactRead(frame, stored, html, defs)
+      expect(residentDigest(frame)).toBeTruthy()
+      return { frame, stored, updatedAt }
+    })
+    const writes = vi.spyOn(store, 'updateFrame')
+    restyle(buttonMain.id, 'fresh')
+    await propagation.whenIdle()
+    const defs = store.getComponents(canvas.id)
+    for (const { frame, stored, updatedAt } of entries) {
+      expect(writes.mock.calls.some(([id]) => frame.id === id)).toBe(false)
+      expect(frame.updatedAt).toBe(updatedAt)
+      expect(frame.rendered).toBeTruthy()
+      expect(residentSource(frame)).toBe(stored)
+      expect(residentDigest(frame)).toBeUndefined()
+      expect(residentOverview(frame)).toBeUndefined()
+      const expected = wakingHtml(stored, defs, frame.id)
+      expect(frameSummary(frame).htmlBytes).toBe(expected.length)
+      expect(residentOverview(frame)?.length).toBe(expected.length)
+      expect(frame.html).toBe(expected)
+      expect(frame.html).toContain('btn fresh')
+      expect(residentDigest(frame)).toBeTruthy()
+    }
+    const first = copies[0]!
+    const prior = residentDigest(first)
+    const length = first.html.length
+    const mark = first.rendered
+    const def = current(canvas.id, button.id)
+    const change = (template: string) =>
+      refreshResident(first, [def.id], [{ ...def, template, rev: def.rev + 1, renderRev: def.rev + 1 }])
+    expect(change('<img src="/a/file.jpg">')).toBeUndefined()
+    expect(change('<doop-use component="Icon"></doop-use>')).toBeUndefined()
+    expect(refreshResident(first, ['other'], defs)).toBe('unchanged')
+    const upgrade = change(def.template.replace('fresh', 'again-longer'))
+    if (typeof upgrade !== 'function') throw new Error('expected a deferred refresh')
+    expect(() =>
+      transaction(() => {
+        store.rerenderFrame(first.id, upgrade)
+        expect(residentDigest(first)).toBeUndefined()
+        expect(frameSummary(first).htmlBytes).toBeGreaterThan(length)
+        expect(first.html).toContain('btn again-longer')
+        throw new Error('refused')
+      }),
+    ).toThrow('refused')
+    expect(first.rendered).toBe(mark)
+    expect(residentDigest(first)).toBe(prior)
+    expect(frameSummary(first).htmlBytes).toBe(length)
+    expect(first.html).toContain('btn fresh')
+  })
+
   it('returns from a main edit without touching any other frame, then reaches them all', async () => {
     const { canvas, buttonMain, frames } = library(300)
     await propagation.whenIdle()
@@ -287,7 +382,7 @@ describe('the propagation queue', () => {
     expect(perFrame.size).toBe(7)
     expect([...perFrame.values()].every((count) => count === 1)).toBe(true)
     expect(framed(frames[1]!.id)).toContain('btn e')
-    const lines = actions.getActivity(canvas.id).filter((item) => item.message.startsWith('updated “Button”'))
+    const lines = activityOf(canvas.id).filter((item) => item.message.startsWith('updated “Button”'))
     expect(lines).toHaveLength(1)
     expect(lines[0]!.message).toBe('updated “Button” in 7 frames')
   })
@@ -366,5 +461,178 @@ describe('what a component update reports', () => {
     expect(applied.propagation).toEqual({ status: 'deferred', frames: 3 })
     await propagation.whenIdle()
     expect(framed(frames[1]!.id)).not.toContain('btn big')
+  })
+})
+
+describe('large frame propagation', () => {
+  const pad = '<p>body</p>'.repeat(4000)
+  async function largeFrame() {
+    const setup = library(2)
+    await propagation.whenIdle()
+    const target = setup.frames[1]!
+    store.updateFrame(target.id, { html: target.html.replace('</body>', pad + '</body>') }, actor.name)
+    return { ...setup, target }
+  }
+
+  it('updates a large frame off-thread, keeping edits and charging its queue operation', async () => {
+    const { buttonMain, target } = await largeFrame()
+    const parses: number[] = []
+    const stop = onOperation({
+      begin() {},
+      end(op) {
+        if (op.name === 'queue propagate frame ' + target.id) parses.push(op.parsedBytes)
+      },
+    })
+    try {
+      let local = false
+      duringPrepare.run = (id) => {
+        if (id === target.id) local = true
+      }
+      restyle(buttonMain.id, 'fresh')
+      await propagation.whenIdle()
+      expect(local).toBe(false)
+      expect(parses[0]).toBeGreaterThan(pad.length)
+      expect(target.html).toContain('btn fresh')
+      expect(target.html).toContain(pad)
+    } finally {
+      stop()
+    }
+  })
+
+  it('keeps a nested main and its copies in sync through the worker', async () => {
+    const { canvas, cardMain, card, buttonMain, frames } = await largeFrame()
+    const before = current(canvas.id, card.id)
+    const label = 'card body '.repeat(4000)
+    store.updateFrame(cardMain.id, { html: cardMain.html.replace('</h2>', '</h2><p>' + label + '</p>') }, actor.name)
+    restyle(buttonMain.id, 'fresh')
+    await propagation.whenIdle()
+    expect(current(canvas.id, card.id).rev).toBeGreaterThan(before.rev)
+    expect(cardMain.html).toContain('btn fresh')
+    expect(frames[0]!.html).toContain('btn fresh')
+    expect(frames[0]!.html).toContain(label.trim())
+  })
+
+  it('discards an in-flight result when a render changes the HTML without changing updatedAt', async () => {
+    const { canvas, target, button } = await largeFrame()
+    const before = target.updatedAt
+    const result = actions.propagateIntoFrame(canvas.id, target.id, [button.id], actor)
+    await Promise.resolve()
+    store.rerenderFrame(target.id, target.html.replace('text 1', 'later'))
+    expect(await result).toEqual({ requeue: true })
+    expect(target.updatedAt).toBe(before)
+    expect(target.html).toContain('later')
+  })
+
+  it('discards an in-flight result when the definition changes', async () => {
+    const { canvas, target, button } = await largeFrame()
+    const result = actions.propagateIntoFrame(canvas.id, target.id, [button.id], actor)
+    store.saveComponent(canvas.id, { ...current(canvas.id, button.id), description: 'changed' })
+    expect(await result).toEqual({ requeue: true })
+  })
+
+  it('discards an in-flight render when a token is edited in place', async () => {
+    const { canvas, target, button } = await largeFrame()
+    const setFont = (value: string) =>
+      store.setTokens(canvas.id, [{ name: '--brand-font', type: 'fontFamily', value }], actor.name)
+    setFont('Brand A')
+    const result = actions.propagateIntoFrame(canvas.id, target.id, [button.id], actor)
+    await Promise.resolve()
+    setFont('Brand B')
+    expect(await result).toEqual({ requeue: true })
+  })
+
+  function queueUpdate({ canvas, target, button }: Awaited<ReturnType<typeof largeFrame>>) {
+    const id = canvas.id
+    const def = current(id, button.id)
+    store.saveComponent(id, {
+      ...def,
+      rev: def.rev + 1,
+      template: def.template.replace('class="btn"', 'class="btn next"'),
+    })
+    propagation.enqueue('propagate', id, [button.id], actor, { onlyFrameIds: [target.id] })
+  }
+
+  it('retries an in-flight render after a property commit on its canvas', async () => {
+    const { holdPropertyCommit } = await import('../server/propertyCommit.ts')
+    const setup = await largeFrame()
+    const { canvas, target } = setup
+    const original = store.rerenderFrame.bind(store)
+    const rerender = vi.spyOn(store, 'rerenderFrame').mockImplementationOnce((id, html) => {
+      const release = holdPropertyCommit(canvas.id)
+      setImmediate(release)
+      return original(id, html)
+    })
+    queueUpdate(setup)
+    await propagation.whenIdle()
+    expect(rerender).toHaveBeenCalledTimes(2)
+    expect(target.html).toContain('btn next')
+  })
+
+  it('times out a stuck render without dropping the next canvas waiting for the worker', async () => {
+    const first = await largeFrame()
+    const second = await largeFrame()
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const send = vi.spyOn(Piscina.prototype, 'run').mockImplementationOnce((_task, options) => {
+      const signal = options?.signal
+      if (!(signal instanceof AbortSignal)) throw new Error('expected a cancellable render')
+      return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+    })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'], shouldClearNativeTimers: true })
+    try {
+      queueUpdate(first)
+      queueUpdate(second)
+      // Start both turns at the same clock time. Only the first can dispatch.
+      await new Promise((resolve) => setImmediate(resolve))
+      await new Promise((resolve) => setImmediate(resolve))
+      vi.advanceTimersByTime(propagation.TURN_TIMEOUT_MS)
+    } finally {
+      vi.useRealTimers()
+    }
+    await propagation.whenIdle()
+    expect(errors).toHaveBeenCalledTimes(1)
+    expect(send).toHaveBeenCalledTimes(2)
+    expect(first.target.html).not.toContain('btn next')
+    expect(second.target.html).toContain('btn next')
+  })
+
+  it('keeps the last visit pending and retries a concurrent edit against the latest HTML', async () => {
+    const setup = await largeFrame()
+    const {
+      canvas: { id },
+      target,
+      button,
+    } = setup
+    queueUpdate(setup)
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(propagation.isPending(id, 'propagate', button.id)).toBe(true)
+    store.updateFrame(target.id, { html: target.html.replace('text 1', 'concurrent') }, actor.name)
+    await propagation.whenCanvasIdle(id)
+    expect(target.html).toContain('concurrent')
+    expect(target.html).toContain('btn next')
+    expect(propagation.isPending(id, 'propagate', button.id)).toBe(false)
+  })
+
+  it('uses the live store when a pasted main needs a lookup in another frame', async () => {
+    const { canvas, target, button } = await largeFrame()
+    const pasted = `<button ${DOOP_ATTR.component}="${button.id}">Copy</button>`
+    store.updateFrame(target.id, { html: target.html.replace('</body>', pasted + '</body>') }, actor.name)
+    const main = current(canvas.id, button.id)
+    propagation.enqueue('propagate', canvas.id, [button.id], actor, { onlyFrameIds: [target.id] })
+    await propagation.whenIdle()
+    expect(current(canvas.id, button.id)).toBe(main)
+    expect(target.html).not.toContain(pasted)
+    expect(target.html.split(`${DOOP_ATTR.instance}="${button.id}"`)).toHaveLength(3)
+  })
+
+  it('cancels an outstanding render and processes the next one on a healthy worker', async () => {
+    const { canvas, target, button, buttonMain } = await largeFrame()
+    const cancel = new AbortController()
+    const result = actions.propagateIntoFrame(canvas.id, target.id, [button.id], actor, { signal: cancel.signal })
+    await Promise.resolve()
+    cancel.abort(new Error('turn cancelled'))
+    await expect(result).rejects.toThrow('turn cancelled')
+    restyle(buttonMain.id, 'recovered')
+    await propagation.whenIdle()
+    expect(target.html).toContain('btn recovered')
   })
 })

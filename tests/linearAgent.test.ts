@@ -2,7 +2,6 @@ import { randomUUID, createHmac } from 'node:crypto'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { stubEnv, unstubAllEnvs } from './envStub.ts'
 import { eq } from 'drizzle-orm'
-import type { drizzle as pgliteDrizzle } from 'drizzle-orm/pglite'
 import express from 'express'
 import type { Server } from 'node:http'
 import { db } from '../server/db/index.ts'
@@ -25,10 +24,11 @@ import { isBanned } from '../server/auth.ts'
 import type { z } from 'zod'
 
 vi.mock('../server/db/index.ts', async () => {
-  const { PGlite } = await import('@electric-sql/pglite')
+  // Real Postgres semantics, without starting a model or hitting Linear.
+  const { migratedPglite } = await import('./support/pgliteSnapshot.ts')
   const { drizzle } = await import('drizzle-orm/pglite')
   const schema = await import('../server/db/schema.ts')
-  return { db: drizzle(new PGlite(), { schema }) }
+  return { db: drizzle(await migratedPglite(), { schema }) }
 })
 vi.mock('../server/resident.ts', () => ({ onFeedback: vi.fn() }))
 vi.mock('../server/auth.ts', () => ({ isBanned: vi.fn().mockResolvedValue(false) }))
@@ -76,9 +76,6 @@ async function session() {
 }
 
 beforeAll(async () => {
-  // Real Postgres semantics, without starting a model or hitting Linear.
-  const { migrate } = await import('drizzle-orm/pglite/migrator')
-  await migrate(db as unknown as ReturnType<typeof pgliteDrizzle>, { migrationsFolder: 'server/db/migrations' })
   const app = express()
   app.use('/webhooks/linear', linearWebhookRouter())
   webhookServer = app.listen(0)
@@ -216,7 +213,7 @@ describe('delegation jobs', () => {
     expect(sent.some((request) => request.query.includes('DoopSessionLink'))).toBe(true)
     expect((await session()).reported).toBe(false)
     const row = await session()
-    actions.completeCard(row.canvasId!, row.taskId!)
+    await actions.completeCard(row.canvasId!, row.taskId!)
     await tickLinear()
     expect((await session()).status).toBe('complete')
     expect((await session()).reported).toBe(true)
@@ -254,7 +251,7 @@ describe('delegation jobs', () => {
     await tickLinear()
     expect((await session()).status).toBe('canceled')
     expect((await session()).reported).toBe(true)
-    expect(actions.getTasks(row.canvasId!).find((task) => task.id === row.taskId)?.failedAt).toBeTruthy()
+    expect((await actions.tasks(row.canvasId!)).find((task) => task.id === row.taskId)?.failedAt).toBeTruthy()
     expect(JSON.stringify(sent.at(-1))).toContain('suspended')
     sessionId = randomUUID()
     await receiveSession(event())
@@ -271,7 +268,7 @@ describe('delegation jobs', () => {
     await tickLinear()
     const row = await session()
     expect(row.status).toBe('running')
-    const card = actions.getTasks(row.canvasId!).find((task) => task.id === row.taskId)!
+    const card = (await actions.tasks(row.canvasId!)).find((task) => task.id === row.taskId)!
     card.startedAt = twoHoursAgo
     await tickLinear()
     expect((await session()).status).toBe('failed')
@@ -301,7 +298,7 @@ describe('delegation jobs', () => {
     )
     const row = await session()
     expect(row.status).toBe('canceled')
-    expect(actions.getTasks(row.canvasId!).find((task) => task.id === row.taskId)?.failedAt).toBeTruthy()
+    expect((await actions.tasks(row.canvasId!)).find((task) => task.id === row.taskId)?.failedAt).toBeTruthy()
     await tickLinear()
     expect((await session()).reported).toBe(true)
   })
@@ -340,7 +337,7 @@ describe('delegation jobs', () => {
     await tickLinear()
     await tickLinear()
     const row = await session()
-    actions.completeCard(row.canvasId!, row.taskId!)
+    await actions.completeCard(row.canvasId!, row.taskId!)
     const fetcher = vi.mocked(fetch)
     const working = fetcher.getMockImplementation()!
     fetcher.mockImplementation(async () => Response.json({ errors: [{ message: 'unavailable' }] }, { status: 503 }))
@@ -360,7 +357,7 @@ describe('delegation jobs', () => {
     await receiveSession(event())
     await tickLinear()
     const row = await session()
-    actions.failCard(row.canvasId!, row.taskId!, 'Model failed')
+    await actions.failCard(row.canvasId!, row.taskId!, 'Model failed')
     await tickLinear()
     expect((await session()).status).toBe('failed')
     expect((await session()).reported).toBe(true)

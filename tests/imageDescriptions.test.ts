@@ -1,12 +1,11 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import sharp from 'sharp'
 import type { PGlite, QueryOptions, Results } from '@electric-sql/pglite'
-import type { drizzle as pgliteDrizzle } from 'drizzle-orm/pglite'
 import { eq } from 'drizzle-orm'
 import { db } from '../server/db/index.ts'
 import * as t from '../server/db/schema.ts'
 import { emitCanvasEvent, onCanvasEvent, type CanvasEvent } from '../server/events.ts'
-import { createAsset, imagesForFrames, storeAsset } from '../server/assets.ts'
+import { createAsset, imagesForFrames, sniffMime, storeAsset } from '../server/assets.ts'
 import {
   DESCRIBE_LONG_EDGE_PX,
   DESCRIBE_TIMEOUT_MS,
@@ -17,6 +16,7 @@ import {
   describerFor,
   enqueueDescription,
   enqueuePending,
+  pendingIds,
   onCanvasEvent as queueOnCanvasEvent,
   startImageDescriptions,
 } from '../server/imageDescriptions.ts'
@@ -40,12 +40,19 @@ const mocks = vi.hoisted(() => ({
 }))
 
 vi.mock('../server/db/index.ts', async () => {
-  const { PGlite } = await import('@electric-sql/pglite')
+  const { migratedPglite } = await import('./support/pgliteSnapshot.ts')
   const { drizzle } = await import('drizzle-orm/pglite')
   const schema = await import('../server/db/schema.ts')
-  return { db: drizzle(new PGlite(), { schema }) }
+  return { db: drizzle(await migratedPglite(), { schema }) }
 })
-vi.mock('../server/db/persist.ts', () => ({ saveCanvas: () => {}, saveFrame: () => {}, saveActivity: () => {} }))
+vi.mock('../server/db/persist.ts', () => ({
+  saveCanvas: () => {},
+  saveFrame: () => {},
+  saveActivity: () => {},
+  deleteCanvas: () => {},
+  /* every canvas lives in store.canvases here: one not there is gone */
+  readCanvas: async () => undefined,
+}))
 vi.mock('../server/storage.ts', () => ({
   storageMode: 'disk',
   putObject: async (key: string, buf: Buffer) => void mocks.objects.set(key, buf),
@@ -78,8 +85,6 @@ const answer = (text: string) => ({ content: [{ type: 'text' as const, text }], 
 
 let png: Buffer
 beforeAll(async () => {
-  const { migrate } = await import('drizzle-orm/pglite/migrator')
-  await migrate(db as unknown as ReturnType<typeof pgliteDrizzle>, { migrationsFolder: 'server/db/migrations' })
   png = await sharp({ create: { width: 3000, height: 1200, channels: 3, background: '#4080ff' } })
     .png()
     .toBuffer()
@@ -110,6 +115,13 @@ describe('storing an image', () => {
     off()
     expect(await row(asset.id)).toMatchObject({ description: null, describeAttempts: 0, describedAt: null })
     expect(seen).toEqual([{ type: 'asset.stored', asset: { ...asset, canvasId } }])
+  })
+
+  it('recognizes AVIF in the compatible brands, ignoring the version and bytes after the file type box', () => {
+    const header = Buffer.from('\x00\x00\x00\x18ftypmif1avifmiafMA1Bavif')
+    expect(sniffMime(header)).toBeUndefined()
+    header.writeUInt32BE(28)
+    expect(sniffMime(header)).toBe('image/avif')
   })
 
   it('is no event for a font, an svg, or an asset without a canvas', async () => {
@@ -184,6 +196,25 @@ describe('the worker', () => {
     expect(mocks.run).toHaveBeenCalledTimes(1)
   })
 
+  it('keeps the AVIF original, describes a JPEG preview and lists the picture for agents', async () => {
+    const avif = await sharp(png).resize(32).avif().toBuffer()
+    const off = onCanvasEvent(queueOnCanvasEvent)
+    const asset = await createAsset(avif, { canvasId: canvas(), uploadedBy: 'alice' }).finally(off)
+    await describeIdle()
+    expect(mocks.objects.get(`${asset.id}.avif`)).toEqual(avif)
+    expect(mocks.run).toHaveBeenCalledTimes(1)
+    const req = mocks.run.mock.calls[0]![0] as AgentTurnRequest
+    const [image] = req.messages[0]!.content
+    if (typeof image === 'string' || image?.type !== 'image' || image.source.type !== 'base64')
+      throw new Error('expected an image preview')
+    expect(image.source.media_type).toBe('image/jpeg')
+    expect((await sharp(Buffer.from(image.source.data, 'base64')).metadata()).format).toBe('jpeg')
+    await db.insert(t.assetRefs).values({ assetId: asset.id, frameId: 'avif-frame' })
+    expect((await imagesForFrames(['avif-frame'])).get('avif-frame')).toEqual([
+      { src: `/a/${asset.id}.avif`, description: 'A checkout screen with a blue Pay button.' },
+    ])
+  })
+
   it('counts a failed attempt and gives up after the last one', async () => {
     const canvasId = canvas()
     const asset = await createAsset(png, { canvasId, uploadedBy: 'alice' })
@@ -239,7 +270,82 @@ describe('the worker', () => {
     const asset = await createAsset(png, { canvasId: canvas('quiet'), uploadedBy: 'alice' })
     expect(await describeAsset(asset.id)).toBe('skipped')
     expect(mocks.run).not.toHaveBeenCalled()
-    expect((await row(asset.id)).describeAttempts).toBe(0)
+    expect(await row(asset.id)).toMatchObject({ describeAttempts: 0, describeSkipped: 'off' })
+  })
+
+  it('marks an image no model can describe once, and no later boot queues it again', async () => {
+    mocks.server.mockReturnValue(null)
+    const asset = await createAsset(png, { canvasId: canvas(), uploadedBy: 'alice' })
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      enqueueDescription(asset.id)
+      await describeIdle()
+      expect(await row(asset.id)).toMatchObject({ description: null, describeSkipped: 'no-model' })
+      expect(log.mock.calls.flat().join('\n')).not.toContain(asset.id)
+    } finally {
+      log.mockRestore()
+    }
+    /* a model connected afterwards describes new uploads, not this one */
+    mocks.server.mockReturnValue(fake('Doop (haiku)'))
+    const later = await createAsset(png, { canvasId: canvas(), uploadedBy: 'alice' })
+    const queued = await pendingIds()
+    expect(queued).toContain(later.id)
+    expect(queued).not.toContain(asset.id)
+    expect(await describeAsset(asset.id)).toBe('skipped')
+    expect(mocks.run).not.toHaveBeenCalled()
+  })
+
+  it('marks an image whose canvas is gone', async () => {
+    const canvasId = canvas()
+    const asset = await createAsset(png, { canvasId, uploadedBy: 'alice' })
+    store.canvases.delete(canvasId)
+    expect(await describeAsset(asset.id)).toBe('skipped')
+    expect(await row(asset.id)).toMatchObject({ describeSkipped: 'no-canvas', describeAttempts: 0 })
+  })
+
+  it('queues at boot only raster images on a canvas', async () => {
+    const svg = await createAsset(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>'), {
+      canvasId: canvas(),
+      uploadedBy: 'a',
+    })
+    const loose = await createAsset(png, { uploadedBy: 'a' })
+    const font = await storeAsset(
+      Buffer.from('wOFF'),
+      { mime: 'font/woff', ext: 'woff' },
+      { canvasId: canvas(), uploadedBy: 'a' },
+    )
+    const raster = await createAsset(png, { canvasId: canvas(), uploadedBy: 'a' })
+    const queued = await pendingIds()
+    expect(queued).toContain(raster.id)
+    expect(queued).not.toContain(svg.id)
+    expect(queued).not.toContain(loose.id)
+    expect(queued).not.toContain(font.id)
+  })
+
+  it('says what became of the boot backlog in one line', async () => {
+    await describeIdle()
+    mocks.server.mockReturnValue(null)
+    await createAsset(png, { canvasId: canvas(), uploadedBy: 'alice' })
+    await createAsset(png, { canvasId: canvas(), uploadedBy: 'alice' })
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      const pending = await enqueuePending()
+      await describeIdle()
+      const lines = log.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith('[describe]'))
+      expect(lines).toHaveLength(1)
+      /* the tests above leave images of their own: count what was said, not a fixed line */
+      const [, total, counts] = /^\[describe\] the (\d+) image\(s\) from an earlier run are checked: (.*)$/.exec(
+        lines[0]!,
+      )!
+      const said = new Map(
+        counts!.split(', ').map((part) => [part.replace(/ \d+$/, ''), Number(/\d+$/.exec(part)![0])]),
+      )
+      expect(Number(total)).toBe(pending)
+      expect([...said.values()].reduce((sum, n) => sum + n, 0)).toBe(pending)
+      expect(said.get('no-model')).toBeGreaterThanOrEqual(2)
+    } finally {
+      log.mockRestore()
+    }
   })
 
   it('picks up the backlog an earlier process left', async () => {
@@ -487,9 +593,12 @@ describe('queue failure regressions', () => {
       expect(Date.now() - started).toBeLessThan(1500)
       expect(read).toHaveBeenCalledWith(expect.any(String), signal)
       finish(png)
-      await new Promise((resolve) => setTimeout(resolve, 20))
+      /* the late read settles a promise nothing waits on any more; a model call it started would
+         come before the one the next description makes, so the count after that shows it */
+      await new Promise((resolve) => setImmediate(resolve))
       expect(mocks.run).not.toHaveBeenCalled()
       expect(await describeAsset(asset.id)).toBe('described')
+      expect(mocks.run).toHaveBeenCalledTimes(1)
     } finally {
       read.mockRestore()
     }
@@ -510,10 +619,11 @@ describe('queue failure regressions', () => {
 
   it('checks for canvas deletion again after loading the image', async () => {
     const storage = await import('../server/storage.ts')
+    const { transaction } = await import('../server/journal.ts')
     const canvasId = canvas()
     const asset = await createAsset(png, { canvasId, uploadedBy: 'alice' })
     const read = vi.spyOn(storage, 'getObject').mockImplementationOnce(async () => {
-      store.canvases.delete(canvasId)
+      transaction(() => store.deleteCanvas(canvasId))
       return png
     })
     try {

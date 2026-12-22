@@ -1,5 +1,6 @@
 import { useState, type RefObject } from 'react'
 import { useStore } from '../lib/store'
+import { useCamera } from '../lib/camera'
 import { isDrawingTool } from '../lib/tools'
 import { useIsMobile } from '../hooks/use-mobile'
 import { ALT_KEY, MOD_KEY } from '../lib/keys'
@@ -32,7 +33,7 @@ export function ZoomControls({
   onFit,
   onFitSelection,
 }: {
-  labelRef: RefObject<HTMLSpanElement>
+  labelRef: RefObject<HTMLSpanElement | null>
   /** ⌘. has hidden the chrome: display:none, so the label ref stays mounted */
   hidden: boolean
   onZoomIn: () => void
@@ -53,7 +54,7 @@ export function ZoomControls({
   /* the typed level, seeded with the current one each time the menu opens */
   const [draft, setDraft] = useState('')
   function onOpenChange(next: boolean) {
-    if (next) setDraft(`${Math.round(useStore.getState().viewport.zoom * 100)}%`)
+    if (next) setDraft(`${Math.round(useCamera.getState().viewport.zoom * 100)}%`)
     setOpen(next)
   }
   function applyDraft() {
@@ -77,16 +78,22 @@ export function ZoomControls({
         hidden && 'hidden',
       )}
     >
-      <ToolbarButton aria-label={t('canvas.zoomOut')} onClick={onZoomOut}>
+      {/* − and + are clicked in quick runs to step the zoom (1.25× a click), which
+          PostHog would count as rage clicks: `ph-no-rageclick` keeps them out of
+          that signal, while each click still reaches autocapture */}
+      <ToolbarButton aria-label={t('canvas.zoomOut')} className="ph-no-rageclick" onClick={onZoomOut}>
         <MinusIcon />
       </ToolbarButton>
       <DropdownMenu open={open} onOpenChange={onOpenChange}>
         <DropdownMenuTrigger asChild>
           <ToolbarButton
             aria-label={t('canvas.zoomLevel')}
-            className="w-auto min-w-[48px] px-1.5 font-mono text-[12px] text-ink md:w-auto md:px-1.5"
+            className="w-auto min-w-[48px] px-1.5 font-mono text-label text-ink md:w-auto md:px-1.5"
           >
-            <span ref={labelRef}>100%</span>
+            {/* Keep the changing digits off the tiles shared by the floating controls. */}
+            <span ref={labelRef} className="will-change-transform">
+              100%
+            </span>
           </ToolbarButton>
         </DropdownMenuTrigger>
         <DropdownMenuContent side="top" align="end" width="md">
@@ -146,6 +153,9 @@ export function ZoomControls({
             </>
           )}
           <DropdownMenuSeparator />
+          <DropdownMenuItem onSelect={() => toggleViewOption('printGuides')}>
+            {viewOptions.printGuides ? t('canvas.hidePrintGuides') : t('canvas.showPrintGuides')}
+          </DropdownMenuItem>
           <DropdownMenuItem onSelect={() => toggleViewOption('cursors')}>
             {viewOptions.cursors ? t('canvas.hideCursors') : t('canvas.showCursors')}
             {hint(`${MOD_KEY}${ALT_KEY}\\`)}
@@ -156,7 +166,7 @@ export function ZoomControls({
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
-      <ToolbarButton aria-label={t('canvas.zoomIn')} onClick={onZoomIn}>
+      <ToolbarButton aria-label={t('canvas.zoomIn')} className="ph-no-rageclick" onClick={onZoomIn}>
         <PlusIcon />
       </ToolbarButton>
     </Toolbar>

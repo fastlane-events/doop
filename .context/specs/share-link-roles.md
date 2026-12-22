@@ -13,8 +13,10 @@ an account.
 private, so older rows (`edit` or `NULL`) keep working with no migration.
 
 `canvasRole(userId, canvas)` in `server/access.ts` answers `'edit' | 'comment' | 'view' | null`:
-ownerless legacy canvases are `edit` (so they can be claimed); the owner, invited members and
-workspace members are `edit`; everyone else gets the link's level, or `null`. Three gates sit on
+ownerless legacy canvases are `edit` (so they can be claimed); the owner of a personal canvas edits,
+invited members get their invite's role, and workspace members get what the workspace and the
+canvas's folder give them ([folders-and-groups.md](folders-and-groups.md)); the link's level adds to
+that, and the highest wins. Three gates sit on
 it: `canAccessCanvas` (read), `canCommentCanvas` and `canEditCanvas`. `hasDurableCanvasAccess`
 is unchanged and never counts a share link at any level, so sync keys, GitHub connections,
 webhooks, automations and live activities stay out of reach of link visitors.
@@ -25,15 +27,15 @@ webhooks, automations and live activities stay out of reach of link visitors.
   route that forgets to name one does not compile. Reads (canvas GET, members, sync flow, doc
   history, frame versions, screenshots) need `view`; comment create, reply and resolve need
   `comment`; everything else that writes needs `edit`: frames, append, delete, approval, version
-  restore, pages, rename, publish, docs, references, proposals, assets, imports (web and the
+  restore, pages, rename, publish, docs, proposals, assets, imports (web and the
   integrations' importers), board cards, task feedback and agent retries. A refused role answers 403 with the
   caller's `role`. Extension canvas routes receive the same helper.
 - An `@mention` turns a comment into a command the resident agent carries out on frames, so a
   comment or reply that mentions an agent needs `edit` (REST and MCP `reply_to_comment`).
-- WebSocket room: the join computes the role and puts it on `init.canvas.role`. Inbound messages
-  are checked against the live role on every message (`roomMessageNeeds`): `cursor` and
-  `viewport` need `view`; `editing` and `frame:drag` need `edit`, and anything unknown needs
-  `edit`. Joins below edit do not start the demo or the resident card kick. Changing the link
+- WebSocket room: the join reads the role and puts it on `init.canvas.role`; the connection keeps
+  it until its access changes. Inbound messages are checked against that role on every message
+  (`roomMessageNeeds`): `cursor` and `viewport` need `view`; `editing` and `frame:drag` need `edit`,
+  and anything unknown needs `edit`. Joins below edit do not start the demo or the resident card kick. Changing the link
   sends each room connection `{ type: 'role', role }` and closes (4403) the ones left without
   access.
 - MCP (`server/mcp.ts`): `canvasFor` / `frameFor` take a required `need` role, mapped per tool
@@ -53,11 +55,11 @@ migration `0065`, null for allowed; `WorkspaceSummary.linkSharing`). Off:
 - Switching it off (`workspaces.setLinkSharing` → `store.closePublicSharing`) makes each canvas in
   it private and takes it out of the Community gallery for good, then tells their rooms
   (`onCanvasSharingClosed`: a `canvas:sharing-closed` message, so an owner's open Share modal
-  follows, then `refreshRoomRoles`, closing link visitors with 4403). The policy and the canvases
-  are one journaled write. Switching it back on reopens nothing by itself.
+  follows, then `refreshRoomRoles`, closing link visitors with 4403). The policy and the canvases' links
+  are stored in one Postgres transaction before it answers. Switching it back on reopens nothing by itself.
 - `PATCH /api/canvases/:id` with a level other than `none` and `PUT /api/canvases/:id/publish`
-  answer 403 `link_sharing_off`; a canvas moved into the workspace is made private on the way in
-  (`store.closeCanvasSharing`); the gallery list and copy route skip such canvases.
+  answer 403 `link_sharing_off`; a canvas moved into the workspace is made private on the way in, in the
+  move's own write (`store.setWorkspace` with `closeSharing`); the gallery list and copy route skip such canvases.
 - The Share modal greys out the link picker, says why and hides the gallery listing.
 
 Owners, invited members and workspace members are unaffected.
@@ -69,7 +71,7 @@ Owners, invited members and workspace members are unaffected.
 `server/index.ts`): REST and MCP still answer 401. A guest joins silent, like a view-as session (no
 presence, nothing it sends is relayed), and is sent the frames without the team's conversation:
 `init` carries no comments, tasks, feedback, activity, decisions or proposals, presences without their `status` line (an agent's status is its task summary) and a canvas without
-`guidelines`, `references` or `memberIds`, and `broadcast` skips the matching messages
+`guidelines` or `memberIds`, and `broadcast` skips the matching messages
 (`GUEST_HIDDEN`, `status` included) and strips `status` from `presence:join`. A private or missing canvas closes the join with the same 4401; turning the link
 off closes a guest with 4403. On either, the client sets `signInRequired` and `App.tsx` swaps in
 the sign-in form at the same URL.
@@ -96,9 +98,9 @@ without a reply field. The server enforces all of it regardless.
 ## Tests
 
 `tests/canvasRole.test.ts` (access matrix, room message roles, stored values) and
-`tests/guestCanvas.test.ts` (signed-out guests: refusal, the view cap, what is withheld, silence,
-link off) and `tests/shareLinkRoles.test.ts` (real server: REST writes refused for view and comment links,
+`tests/guestCanvas.server.test.ts` (signed-out guests: refusal, the view cap, what is withheld, silence,
+link off) and `tests/shareLinkRoles.server.test.ts` (real server: REST writes refused for view and comment links,
 comments allowed for comment links, the @mention rule, WS drag/editing not relayed, MCP writes
 refused for a visitor's agent key, live role change and disconnect) and
-`tests/workspaceLinkSharing.test.ts` (the workspace switch: admins only, rooms closed, links and
+`tests/workspaceLinkSharing.server.test.ts` (the workspace switch: admins only, rooms closed, links and
 listings refused, a canvas moved in, switching back on).

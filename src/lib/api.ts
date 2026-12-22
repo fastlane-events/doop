@@ -1,20 +1,49 @@
+import { nanoid } from 'nanoid'
+import type { PropertyCommand, ReferenceChange } from '../../shared/componentPropertyCommand'
+import type { InstanceChange as InstanceChangeInput } from '../../shared/componentCommands'
+export type { InstanceChangeInput }
 import { useStore } from './store'
 import { frameHtmlReady } from './pages'
+import { noteOwnEdit } from './actorReads'
+import { reportFailedResponse, reportNetworkFailure } from './apiFailures'
+import { beginLocalEdit } from './localEdits'
 import type { InstanceSettings, InstanceSettingsPatch } from '../../shared/instanceSettings'
 import { beginFrameSave } from './frameSaves'
 import { COMPOSES_HEADER } from '../../shared/frameCompose'
 import { frameSource } from './frameCompose'
+import { EditConflict, actorTakes, editOnActor } from './actorFrames'
 import type { StackWrite } from '../../shared/frameStack'
-import type { LocalAgentPreference, LocalAgentJob, LocalAgentResult } from '../../shared/localAgent'
+import type { FrameStatus } from '../../shared/frameStatuses'
+import type {
+  CliAgentId,
+  CliAgentPreference,
+  LocalAgentKind,
+  LocalAgentPreference,
+  LocalAgentJob,
+  LocalAgentResult,
+  LocalProvider,
+} from '../../shared/localAgent'
 import type { ImageDescriptionMode, ImageDescriptionPreference } from '../../shared/imageDescriptions'
 import type { AgentRunners, RunnerPick, RunnerProvider } from '../../shared/agentRunner'
 import type { CustomProviderConfig, CustomProviderKind } from '../../shared/customProvider'
 import type { NotificationPrefs, NotificationSettings } from '../../shared/notifications'
 import type { WebhookDeliveryResult, WebhookEventType, WebhookInfo } from '../../shared/webhooks'
 import type { AgentFeedbackKind, AgentFeedbackReport } from '../../shared/agentFeedback'
+import type { OnboardingAnswers, OnboardingProfile } from '../../shared/onboarding'
 import type { ProductFeedbackInput } from '../../shared/productFeedback'
 import type {
+  ApprovalPolicy,
+  FolderAccess,
+  FolderDetail,
+  FolderRole,
+  FolderSummary,
+  PersonalCanvasPolicy,
+  PrincipalType,
+  UserGroup,
+} from '../../shared/folders'
+import type {
   ActivityItem,
+  AgentTask,
   ClientCanvas,
   CanvasMeta,
   CardScope,
@@ -37,15 +66,11 @@ import type {
 } from '../../shared/types'
 import type { Automation, AutomationRun, AutomationTrigger, Schedule, Step } from '../../shared/automations'
 import type { BillingInterval, Plan } from '../../shared/billing'
-import type { LinkAccess } from '../../shared/canvasRole'
+import type { CanvasRole, LinkAccess } from '../../shared/canvasRole'
 import type { CommentAnchorInput } from '../../shared/comments'
-import type {
-  ComponentCode,
-  ComponentProp,
-  ComponentSnapshot,
-  PartOverride,
-  WireComponentDef,
-} from '../../shared/components'
+import type { ComponentCode, ComponentProp, ComponentSnapshot, WireComponentDef } from '../../shared/components'
+
+export type ComponentPreview = { html: string; width: number; height: number; variants: number } | { image: string }
 
 /** What the server says about a component beyond the definition itself. */
 export interface ComponentInfo {
@@ -60,6 +85,16 @@ export interface ComponentInfo {
   library_update_available?: { from_rev: number; to_rev: number; canvas_id: string }
   rev: number
   usage_by_frame: { id: string; name: string; instances: number; approved: boolean }[]
+}
+
+export interface CommunityComponent {
+  id: string
+  name: string
+  signature: string
+  description: string
+  dependencies: string[] | null
+  localName?: string
+  conflict?: string
 }
 
 export interface ComponentLibrary {
@@ -103,7 +138,8 @@ export interface CanvasLibrary {
   changes: LibraryChangeEntry[]
   published_at?: number
   published_by?: string
-  updates: { id: string; name: string; instances: number }[]
+  /** The notification summary omits instance counts. */
+  updates: { id: string; name: string; instances?: number }[]
   /** as a library: the canvases using it that are on an older publication */
   behind?: { id: string; name: string; components: string[] }[]
 }
@@ -136,13 +172,6 @@ export interface ComponentImpact {
   }
 }
 
-export interface InstanceChangeInput {
-  instanceId: string
-  props?: Record<string, string>
-  overrides?: Record<string, PartOverride>
-  reset?: boolean | string[]
-  detach?: boolean
-}
 import type { CustomFont } from '../../shared/fonts'
 import type {
   BuiltInAgent,
@@ -171,6 +200,8 @@ export interface CanvasMember {
   /** the profile photo's URL when the person uploaded one */
   image?: string
   owner: boolean
+  /** what an invited member may do; unset for the owner */
+  role?: CanvasRole
 }
 
 /** A write-only design-sync key: apps embed its secret in the doop-sync
@@ -194,6 +225,15 @@ export interface AgentKeyInfo {
   start: string
   createdAt: number
   lastUsedAt: number | null
+}
+
+/** An MCP client this person authorized over OAuth (Claude Code, Cursor…)
+ *  that still holds a live token. */
+export interface McpConnectionInfo {
+  clientId: string
+  name: string
+  connectedAt: number
+  lastUsedAt: number
 }
 
 /** The flow map of a canvas's synced app(s): link hotspots between frames
@@ -260,7 +300,7 @@ export interface GithubImportResult {
   handedOver?: number
 }
 
-export interface DiscoveredPage {
+interface DiscoveredPage {
   url: string
   title: string
 }
@@ -271,6 +311,9 @@ export interface DiscoveredSite {
   truncated: boolean
 }
 
+/** A CLI agent as the account has it set, and whether a desktop that can run it is polling. */
+export type CliAgentStatus = CliAgentPreference & { online: boolean }
+
 /** The Doop Agent's free-task meter for the signed-in user. */
 export interface Allowance {
   used: number
@@ -279,7 +322,7 @@ export interface Allowance {
   connected: boolean
   /** connected a model account the Doop Agent itself can run on */
   byoModel: boolean
-  byoKind?: ModelAccountKind | 'claude-local' | 'gemini-cloud'
+  byoKind?: ModelAccountKind | LocalProvider | 'gemini-cloud'
   byoEmail?: string
   /** a custom provider's name, when that is the default */
   byoName?: string
@@ -290,7 +333,7 @@ export interface Allowance {
 /** A built-in provider, or a custom one a person added (`custom:<id>`). */
 export type ModelAccountKind = BuiltinModelAccountKind | CustomProviderKind
 
-export type BuiltinModelAccountKind =
+type BuiltinModelAccountKind =
   | 'chatgpt'
   | 'openai-key'
   | 'anthropic-key'
@@ -299,6 +342,8 @@ export type BuiltinModelAccountKind =
   | 'deepseek-key'
   | 'kimi-key'
   | 'kimi-code'
+  | 'mistral-key'
+  | 'mistral-sub'
 
 /** An in-flight device sign-in: the user types `userCode` at `verificationUrl`
  *  and the server polls OpenAI until they approve. */
@@ -317,6 +362,9 @@ export interface AgentModelOption {
   vision?: boolean
   /** true on a curated entry the provider's live catalog confirmed */
   recommended?: boolean
+  /** the reasoning_effort wire values this model supports, when its catalog
+   *  entry lists them — the effort dial offers only these */
+  efforts?: string[]
 }
 
 /** The connected provider's live model list, or the curated menu when the
@@ -336,14 +384,16 @@ export interface ModelAccountStatus {
   plan?: string
   /** the model tier this account runs on right now */
   model?: string
-  /** the reasoning effort in effect; only the OpenAI kinds have one */
+  /** the reasoning effort in effect; the kinds that take one have one */
   effort?: string
   connectedAt: number
+  /** The subscription sign-in was refused; it runs nothing until reconnected. */
+  signedOut?: true
   /** a custom provider's description: never its key or header values */
   custom?: CustomProviderStatus
 }
 
-export interface CustomProviderStatus extends CustomProviderConfig {
+interface CustomProviderStatus extends CustomProviderConfig {
   headerNames: string[]
   hasKey: boolean
 }
@@ -362,6 +412,8 @@ export interface ModelAccounts {
   default?: RunnerProvider
   /** false when the server has switched the ChatGPT flow off */
   chatgptEnabled: boolean
+  /** false when the server has no MISTRAL_OAUTH_CLIENT_ID configured */
+  mistralSubEnabled: boolean
   /** the menu each provider's picker offers: curated for the built-in
    *  kinds, as listed for each connected custom provider */
   menus: Partial<Record<ModelAccountKind, AgentModelOption[]>>
@@ -374,6 +426,14 @@ export interface ImageModelStatus {
   id: string
   available: boolean
   selected: boolean
+  /** the custom provider that would draw it, when one does */
+  via?: string
+}
+
+export interface ImageModels {
+  models: ImageModelStatus[]
+  /** false when the server has switched custom providers off */
+  customProviders?: boolean
 }
 
 export interface WebsiteImportResult {
@@ -393,7 +453,6 @@ export interface AutomationInput {
 /** The Integrations page: per-provider connection state. A provider the
  *  server has no app credentials for reports `enabled: false`. */
 export interface IntegrationsStatus {
-  [integration: string]: unknown
   meta: {
     enabled: boolean
     connected: boolean
@@ -402,8 +461,12 @@ export interface IntegrationsStatus {
     connectedAt?: number
     expiresAt?: number | null
   }
+  /** one key per extension (see src/integrations) — each integration's
+   *  client module knows its own shape */
+  [integration: string]: unknown
 }
 import { getIdentity } from './identity'
+import { editorSession } from './editorSession'
 
 function agentScope(workspaceId: string | undefined): string {
   return workspaceId ? `?workspace=${encodeURIComponent(workspaceId)}` : ''
@@ -433,9 +496,12 @@ function actor() {
 export class ApiError extends Error {
   status: number
   body: Record<string, unknown>
-  constructor(status: number, text: string) {
+  /** seconds the server asked to wait before trying again (`Retry-After`), when it said */
+  retryAfterS?: number
+  constructor(status: number, text: string, retryAfterS?: number) {
     super(`${status} ${text}`)
     this.status = status
+    if (retryAfterS !== undefined) this.retryAfterS = retryAfterS
     try {
       this.body = JSON.parse(text)
     } catch {
@@ -451,18 +517,38 @@ export function paywalledWorkspace(err: unknown): string | null {
   return typeof err.body.workspaceId === 'string' ? err.body.workspaceId : null
 }
 
+/** A new canvas made from an open one: in that canvas's workspace, or in the
+ *  account's own space when the workspace is not theirs to add to (a canvas
+ *  shared from a team they are not in), as a duplicate lands. A workspace
+ *  without a plan still answers with its paywall. */
+export async function createCanvasBeside(workspaceId: string | undefined): Promise<ClientCanvas> {
+  if (!workspaceId) return api.createCanvas('Untitled canvas')
+  try {
+    return await api.createCanvas('Untitled canvas', workspaceId)
+  } catch (err) {
+    if (!(err instanceof ApiError) || err.status !== 404) throw err
+    return api.createCanvas('Untitled canvas')
+  }
+}
+
 export function errorMessage(err: unknown, fallback: string): string {
   if (err instanceof ApiError) return String(err.body.error ?? err.body.message ?? fallback)
   return fallback
 }
 
+/** A `.catch` for a canvas action whose success shows itself (a broadcast, the list it changes):
+ *  its failure says why in the canvas's toast instead of only in the console. */
+export function noticeFailure(fallback: string): (err: unknown) => void {
+  return (err) => useStore.getState().pushNotice(errorMessage(err, fallback))
+}
+
 export async function req<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
+  const res = await reportedFetch(url, {
     /* this client composes frames itself, so answers carry their source */
     headers: { 'Content-Type': 'application/json', [COMPOSES_HEADER]: '1' },
     ...init,
   })
-  if (!res.ok) throw new ApiError(res.status, await res.text())
+  if (!res.ok) throw new ApiError(res.status, await res.text(), retryAfterOf(res))
   return res.json()
 }
 
@@ -487,6 +573,47 @@ function putGuideline(url: string, markdown: string, title?: string, kind?: Guid
     method: 'PUT',
     body: JSON.stringify({ markdown, ...(title !== undefined ? { title } : {}), ...(kind ? { kind } : {}) }),
   })
+}
+
+/** `fetch` for the app's own API: a call the server failed (5xx) or that got no answer is
+ *  reported to analytics (src/lib/apiFailures.ts) on its way to the caller, who sees the
+ *  response or the rejection exactly as `fetch` gave it. */
+export async function reportedFetch(url: string, init: RequestInit): Promise<Response> {
+  let res: Response
+  try {
+    res = await fetch(url, init)
+  } catch (error) {
+    reportNetworkFailure(init.method, url, error)
+    throw error
+  }
+  if (!res.ok) reportFailedResponse(init.method, url, res)
+  return res
+}
+
+function retryAfterOf(res: Response): number | undefined {
+  const header = res.headers.get('Retry-After')
+  const seconds = header === null || header.trim() === '' ? NaN : Number(header)
+  return Number.isFinite(seconds) && seconds >= 0 ? seconds : undefined
+}
+
+/** canvas-actors: how often an edit sent through the app API under its request id is sent while
+ *  the server answers 503 (its canvas's actor busy), and the longest wait between two tries. */
+const throughRetry = { tries: 3, maxWaitS: 10 }
+
+/** An edit sent through the app API under the request id it was sent to the actor with: a 503
+ *  (the actor did not take it in time) is sent again after `Retry-After`, under the same id, at
+ *  most `throughRetry.tries` times in all; an edit the actor committed meanwhile is then answered
+ *  as committed, never written twice, so a caller hears no failure for an edit that landed. */
+async function sendUnderRequestId<T>(send: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await send()
+    } catch (error) {
+      if (!(error instanceof ApiError && error.status === 503) || attempt >= throughRetry.tries) throw error
+      const waitS = Math.min(throughRetry.maxWaitS, error.retryAfterS ?? 1)
+      await new Promise((resolve) => setTimeout(resolve, waitS * 1000))
+    }
+  }
 }
 
 export const api = {
@@ -559,34 +686,64 @@ export const api = {
     req<NotificationSettings>('/api/notifications', { method: 'PUT', body: JSON.stringify(prefs) }),
   sendProductFeedback: (feedback: ProductFeedbackInput) =>
     req<{ ok: true }>('/api/product-feedback', { method: 'POST', body: JSON.stringify(feedback) }),
+  onboarding: () => req<{ profile: OnboardingProfile | null }>('/api/me/onboarding'),
+  saveOnboarding: (answers: OnboardingAnswers) =>
+    req<{ profile: OnboardingProfile }>('/api/me/onboarding', { method: 'PUT', body: JSON.stringify(answers) }),
   imageDescriptions: () => req<ImageDescriptionPreference>('/api/image-descriptions'),
   setImageDescriptions: (mode: ImageDescriptionMode) =>
     req<ImageDescriptionPreference>('/api/image-descriptions', { method: 'PUT', body: JSON.stringify({ mode }) }),
   localAgent: () => req<LocalAgentPreference>('/api/local-agent'),
   setLocalAgent: (preference: LocalAgentPreference) =>
     req<LocalAgentPreference>('/api/local-agent', { method: 'PUT', body: JSON.stringify(preference) }),
-  pollLocalAgent: (deviceId: string) =>
+  /** `agents`: what this desktop can run right now */
+  pollLocalAgent: (deviceId: string, agents: LocalAgentKind[]) =>
     req<{ job: LocalAgentJob | null; enabled: boolean }>('/api/local-agent/poll', {
       method: 'POST',
-      body: JSON.stringify({ deviceId }),
+      body: JSON.stringify({ deviceId, agents }),
     }),
+  cliAgents: () => req<Record<CliAgentId, CliAgentStatus>>('/api/local-agent/cli'),
+  /** Changes only what is given; the rest stays as the account has it. */
+  setCliAgent: (agent: CliAgentId, preference: { enabled?: boolean; model?: string; models?: string[] }) =>
+    req<CliAgentStatus>(`/api/local-agent/cli/${agent}`, { method: 'PUT', body: JSON.stringify(preference) }),
   finishLocalAgent: (id: string, deviceId: string, result: LocalAgentResult) =>
     req<{ ok: boolean }>(`/api/local-agent/finish/${id}`, {
       method: 'POST',
       body: JSON.stringify({ deviceId, ...result }),
     }),
   stopLocalAgent: () => req<{ ok: boolean }>('/api/local-agent/stop', { method: 'POST' }),
+  async workingCanvases(ids: string[]) {
+    const working: string[] = []
+    for (let i = 0; i < ids.length; i += 100) {
+      const batch = await req<string[]>('/api/desktop/working-canvases', {
+        method: 'POST',
+        body: JSON.stringify({ canvasIds: ids.slice(i, i + 100) }),
+      })
+      working.push(...batch)
+    }
+    return working
+  },
   listCanvases: () => req<CanvasMeta[]>('/api/canvases'),
   getCanvas: (id: string) => req<ClientCanvas>(`/api/canvases/${id}`),
   deleteCanvas: (id: string) => req(`/api/canvases/${id}`, { method: 'DELETE' }),
   homeActivity: () => req<HomeActivity[]>('/api/home/activity'),
-  createCanvas: (name: string, workspaceId?: string) =>
-    req<ClientCanvas>('/api/canvases', { method: 'POST', body: JSON.stringify({ name, workspaceId }) }),
+  canvasActivity: (canvasId: string) => req<ActivityItem[]>(`/api/canvases/${canvasId}/activity`),
+  /* a folder implies its workspace; neither is where the person's new canvases go */
+  createCanvas: (name: string, workspaceId?: string, folderId?: string) =>
+    req<ClientCanvas>('/api/canvases', { method: 'POST', body: JSON.stringify({ name, workspaceId, folderId }) }),
   /* file a canvas in a workspace, or back in its owner's personal space (null) */
   moveCanvas: (id: string, workspaceId: string | null) =>
     req(`/api/canvases/${id}/workspace`, { method: 'PUT', body: JSON.stringify({ workspaceId }) }),
+  /* file a workspace canvas in one of its folders, or on its top level (null) */
+  moveCanvasToFolder: (id: string, folderId: string | null) =>
+    req(`/api/canvases/${id}/folder`, { method: 'PUT', body: JSON.stringify({ folderId }) }),
   duplicateCanvas: (id: string) => req<ClientCanvas>(`/api/canvases/${id}/duplicate`, { method: 'POST' }),
   claimCanvas: (id: string) => req(`/api/canvases/${id}/claim`, { method: 'POST' }),
+  /* "Set as thumbnail": the frame dashboards preview the canvas by; null resets it */
+  setCanvasThumbnail: (id: string, frameId: string | null) =>
+    req<{ thumbnailFrameId: string | null }>(`/api/canvases/${id}/thumbnail`, {
+      method: 'PUT',
+      body: JSON.stringify({ frameId }),
+    }),
   renameCanvas: (id: string, name: string) =>
     req('/api/canvases/' + id, { method: 'PATCH', body: JSON.stringify({ name, actor: actor() }) }),
   /* owner-only: what the share link grants people who aren't invited */
@@ -600,11 +757,24 @@ export const api = {
     }),
   unpublishCanvas: (id: string) => req(`/api/canvases/${id}/publish`, { method: 'DELETE' }),
   listCommunity: () => req<CommunityItem[]>('/api/community'),
+  communityComponents: (canvasId: string, listing: string) =>
+    req<{ components: CommunityComponent[]; version: string }>(
+      `/api/canvases/${canvasId}/community-components/${listing}`,
+    ),
+  communityPreview: (listing: string, id: string) =>
+    req<ComponentPreview>(`/api/community/${listing}/components/${id}/preview`),
+  copyCommunityComponents: (canvasId: string, listing: string, selected: string[], version: string) =>
+    req<{ count: number }>(`/api/canvases/${canvasId}/community-components/${listing}`, {
+      method: 'POST',
+      body: JSON.stringify({ selected, version }),
+    }),
   copyCommunityCanvas: (id: string) => req<ClientCanvas>(`/api/community/${id}/copy`, { method: 'POST' }),
   /* collaborators: the owner plus invited members */
   listMembers: (canvasId: string) => req<CanvasMember[]>(`/api/canvases/${canvasId}/members`),
-  inviteMember: (canvasId: string, email: string) =>
-    req<CanvasMember>(`/api/canvases/${canvasId}/members`, { method: 'POST', body: JSON.stringify({ email }) }),
+  inviteMember: (canvasId: string, email: string, role: CanvasRole = 'edit') =>
+    req<CanvasMember>(`/api/canvases/${canvasId}/members`, { method: 'POST', body: JSON.stringify({ email, role }) }),
+  setMemberRole: (canvasId: string, userId: string, role: CanvasRole) =>
+    req(`/api/canvases/${canvasId}/members/${userId}`, { method: 'PATCH', body: JSON.stringify({ role }) }),
   removeMember: (canvasId: string, userId: string) =>
     req(`/api/canvases/${canvasId}/members/${userId}`, { method: 'DELETE' }),
   /* design-sync keys for the embeddable snippet */
@@ -619,6 +789,9 @@ export const api = {
   createAgentKey: (name: string) =>
     req<AgentKeyInfo & { secret: string }>('/api/agent-keys', { method: 'POST', body: JSON.stringify({ name }) }),
   deleteAgentKey: (keyId: string) => req(`/api/agent-keys/${keyId}`, { method: 'DELETE' }),
+  listMcpConnections: () => req<McpConnectionInfo[]>('/api/mcp-connections'),
+  disconnectMcpClient: (clientId: string) =>
+    req(`/api/mcp-connections/${encodeURIComponent(clientId)}`, { method: 'DELETE' }),
   /* GitHub repos connected as import sources */
   listGithubConnections: (canvasId: string) => req<GithubConnectionInfo[]>(`/api/canvases/${canvasId}/github`),
   connectGithub: (canvasId: string, input: { repo: string; token?: string; pass?: string; branch?: string }) =>
@@ -672,15 +845,15 @@ export const api = {
       method: 'DELETE',
     }),
   /* design memory */
-  pinReference: (canvasId: string, frameId: string) =>
-    req(`/api/canvases/${canvasId}/references`, { method: 'POST', body: JSON.stringify({ frameId }) }),
-  unpinReference: (canvasId: string, refId: string) =>
-    req(`/api/canvases/${canvasId}/references/${refId}`, { method: 'DELETE' }),
+  setDecisionCapture: (canvasId: string, enabled: boolean) =>
+    req(`/api/canvases/${canvasId}/decision-capture`, { method: 'PUT', body: JSON.stringify({ enabled }) }),
+  deleteDecision: (canvasId: string, id: string) =>
+    req(`/api/canvases/${canvasId}/decisions/${id}`, { method: 'DELETE' }),
   resolveProposal: (canvasId: string, proposalId: string, accept: boolean) =>
     req(`/api/canvases/${canvasId}/proposals/${proposalId}`, { method: 'POST', body: JSON.stringify({ accept }) }),
-  /* raw image bytes -> permanent /a/ URL (5 MB on Free, 100 MB on Pro; type sniffed server-side) */
+  /* raw image bytes -> permanent /a/ URL (plan limit and type checked server-side) */
   uploadAsset: async (canvasId: string, blob: Blob) => {
-    const res = await fetch(`/api/canvases/${canvasId}/assets`, {
+    const res = await reportedFetch(`/api/canvases/${canvasId}/assets`, {
       method: 'POST',
       headers: { 'Content-Type': blob.type || 'application/octet-stream' },
       body: blob,
@@ -722,6 +895,19 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ pageId: guide.pageId, axis: guide.axis, at: guide.at }),
     }),
+  /* print: the canvas's color map, the colors frames use, the CMYK profiles */
+  printColors: (canvasId: string, frameIds: readonly string[]) =>
+    req<{
+      colors: { hex: string; uses: number }[]
+      printColors: import('../../shared/printColors').PrintColor[]
+    }>(`/api/canvases/${canvasId}/print-colors?frames=${frameIds.map(encodeURIComponent).join(',')}`),
+  setPrintColors: (canvasId: string, colors: import('../../shared/printColors').PrintColor[], signal: AbortSignal) =>
+    req<{ printColors: import('../../shared/printColors').PrintColor[] }>(`/api/canvases/${canvasId}/print-colors`, {
+      method: 'PUT',
+      signal,
+      body: JSON.stringify({ colors }),
+    }),
+  printProfiles: () => req<{ profiles: { id: string; name: string; condition: string }[] }>('/api/print/profiles'),
   deleteGuide: (canvasId: string, guideId: string) =>
     req<{ ok: true }>(`/api/canvases/${canvasId}/guides/${guideId}`, { method: 'DELETE' }),
   duplicatePage: (canvasId: string, pageId: string) =>
@@ -741,31 +927,74 @@ export const api = {
         actor: actor(),
       }),
     }),
-  updateFrame: async (frameId: string, patch: Partial<Frame>, expectedUpdatedAt?: number) => {
+  updateFrame: async (frameId: string, patch: Partial<Frame>, expectedUpdatedAt?: number, after?: Promise<void>) => {
     /* HTML made from a frame whose page this browser has not read (or holds
        stale) would save a blank or old design over the real one */
     if (patch.html !== undefined && !frameHtmlReady(useStore.getState(), frameId))
       throw new Error('This page is still loading; try again in a moment.')
     const finish = ['html', 'width', 'height'].some((key) => key in patch) ? beginFrameSave(frameId) : () => {}
+    /* no read from the canvas's actor is laid over this frame until the edit's answer is in */
+    const settled = beginLocalEdit(frameId)
     /* only ever a frame's source leaves this browser: on a canvas on an actor the edit
        is stored as sent, with no server pass to take composed blocks out again */
     const sent = patch.html === undefined ? patch : { ...patch, html: frameSource(patch.html) }
     try {
-      return await req<Frame>('/api/frames/' + frameId, {
-        method: 'PATCH',
-        body: JSON.stringify({ ...sent, expectedUpdatedAt, actor: actor() }),
-      })
+      /* canvas-actors: on a canvas on an actor the edit goes straight there;
+         if that fails, the app API below saves it the usual way */
+      /* `requestId`: an edit sent to the actor whose answer was lost; on a canvas the actor
+         writes, the server hands it to the actor under that id, which answers one it already
+         committed as committed rather than writing it twice */
+      const save = (requestId?: string) =>
+        req<Frame>('/api/frames/' + frameId, {
+          method: 'PATCH',
+          body: JSON.stringify({ ...sent, expectedUpdatedAt, actor: actor(), ...(requestId ? { requestId } : {}) }),
+        })
+      /* A queued Inspector edit belongs to the canvas where it was typed.
+         Capture its source and destination before waiting for the prior write. */
+      const canvas = useStore.getState().canvas
+      if (after) await after
+      if (canvas?.frameStore === 'actor' && actorTakes(sent)) {
+        const edited = await editOnActor(
+          canvas.id,
+          frameId,
+          sent,
+          (error, requestId) => {
+            console.warn('[canvas actors] direct edit failed; saving through the app', error)
+            return sendUnderRequestId(() => save(requestId))
+          },
+          expectedUpdatedAt,
+        ).catch((error: unknown) => {
+          /* refused as the app API refuses a save the frame moved past: the same 409, with
+             the frame as it stands (left out when the actor could not read it whole), so every
+             caller handles it as it does that one */
+          if (error instanceof EditConflict) {
+            const frame = error.frame?.html === undefined ? undefined : error.frame
+            throw new ApiError(409, JSON.stringify({ error: error.message, ...(frame ? { frame } : {}) }))
+          }
+          throw error
+        })
+        /* on a canvas whose frames this browser reads from the actor, the HTML it holds is this */
+        noteOwnEdit(edited)
+        if (edited.html !== undefined) return edited as Frame
+        /* the actor could not read the frame back: the HTML this browser sent, else the copy
+           it holds, else none (the frame stays unloaded); never an empty document. The room
+           brings the frame as stored */
+        const html = sent.html ?? useStore.getState().canvas?.frames.find((frame) => frame.id === frameId)?.html
+        return (html === undefined ? edited : { ...edited, html }) as Frame
+      }
+      return await save()
     } finally {
       finish()
+      settled()
     }
   },
   components: (canvasId: string) => req<ComponentInfo[]>(`/api/canvases/${canvasId}/components`),
   componentPreview: (canvasId: string, componentId: string) =>
-    req<{ html: string; width: number; height: number; variants: number }>(
-      `/api/canvases/${canvasId}/components/${componentId}/preview`,
-    ),
-  componentLibraries: (canvasId: string) => req<ComponentLibrary[]>(`/api/canvases/${canvasId}/component-libraries`),
-  canvasLibrary: (canvasId: string) => req<CanvasLibrary>(`/api/canvases/${canvasId}/library`),
+    req<ComponentPreview>(`/api/canvases/${canvasId}/components/${componentId}/preview?thumbnail=1`),
+  componentLibraries: (canvasId: string, publishedOnly = false) =>
+    req<ComponentLibrary[]>(`/api/canvases/${canvasId}/component-libraries${publishedOnly ? '?published=1' : ''}`),
+  canvasLibrary: (canvasId: string, summary = false) =>
+    req<CanvasLibrary>(`/api/canvases/${canvasId}/library${summary ? '?summary=1' : ''}`),
   publishLibrary: (canvasId: string, components?: string[]) =>
     req<{ published: LibraryChangeEntry[]; removed: LibraryChangeEntry[] }>(
       `/api/canvases/${canvasId}/library/publish`,
@@ -778,8 +1007,8 @@ export const api = {
     }),
   /** a published component as its library last published it, before this canvas uses it */
   libraryPreview: (canvasId: string, libraryCanvasId: string, componentId: string) =>
-    req<{ html: string; width: number; height: number; variants: number }>(
-      `/api/canvases/${canvasId}/components/${componentId}/preview?library=${encodeURIComponent(libraryCanvasId)}`,
+    req<ComponentPreview>(
+      `/api/canvases/${canvasId}/components/${componentId}/preview?thumbnail=1&library=${encodeURIComponent(libraryCanvasId)}`,
     ),
   /** pull the library's latest publication into every canvas of the workspace using it */
   updateLibraryEverywhere: (canvasId: string) =>
@@ -846,21 +1075,40 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+  editProperty: (command: PropertyCommand, fullFrame = false) =>
+    req<{
+      kind: 'committed' | 'repeated'
+      changed: boolean
+      version: number
+      frame?: Frame
+      patch?: { frame: Omit<Frame, 'html'>; reference: ReferenceChange; digest: string }
+    }>(`/api/frames/${command.frameId}/component-property`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        command,
+        includeFrame: true,
+        framePatch: fullFrame ? undefined : 1,
+        actor: { clientId: editorSession().instanceEditClientId },
+      }),
+    }),
   changeInstances: (frameId: string, changes: InstanceChangeInput[]) =>
     req<{ frame: Frame; missing: string[] }>(`/api/frames/${frameId}/instances`, {
       method: 'PATCH',
-      body: JSON.stringify({ changes }),
+      body: JSON.stringify({ changes, actor: { clientId: editorSession().instanceEditClientId } }),
     }),
   /* several frames' stacking order at once, all or nothing */
   restackFrames: (canvasId: string, frames: StackWrite[]) =>
     req<Frame[]>(`/api/canvases/${canvasId}/stack`, { method: 'PUT', body: JSON.stringify({ frames }) }),
   deleteFrame: (frameId: string, expectedUpdatedAt?: number) =>
     req('/api/frames/' + frameId, { method: 'DELETE', body: JSON.stringify({ expectedUpdatedAt, actor: actor() }) }),
-  setFrameApproval: (frameId: string, status: 'ready_for_dev' | 'draft', expectedUpdatedAt: number) =>
+  /* a frame's status: one of its canvas's frame statuses (shared/frameStatuses.ts) */
+  setFrameStatus: (frameId: string, statusId: string, expectedUpdatedAt: number) =>
     req<Frame>(`/api/frames/${frameId}/approval`, {
       method: 'PUT',
-      body: JSON.stringify({ status, expectedUpdatedAt }),
+      body: JSON.stringify({ statusId, expectedUpdatedAt }),
     }),
+  canvasFrameStatuses: (canvasId: string) =>
+    req<{ statuses: FrameStatus[] }>(`/api/canvases/${canvasId}/frame-statuses`),
   /* design history: the states earlier edits replaced, newest first (no HTML) */
   frameVersions: (frameId: string) => req<FrameVersionInfo[]>(`/api/frames/${frameId}/versions`),
   frameVersion: (frameId: string, versionId: string) =>
@@ -918,6 +1166,14 @@ export const api = {
     req<ModelAccounts>('/api/model-account/kimi-key', { method: 'POST', body: JSON.stringify({ apiKey }) }),
   connectKimiCodeKey: (apiKey: string) =>
     req<ModelAccounts>('/api/model-account/kimi-code', { method: 'POST', body: JSON.stringify({ apiKey }) }),
+  connectMistralKey: (apiKey: string) =>
+    req<ModelAccounts>('/api/model-account/mistral-key', { method: 'POST', body: JSON.stringify({ apiKey }) }),
+  mistralSubAuthorize: () =>
+    req<{ url: string; state: string; catching: boolean }>('/api/model-account/mistral-sub/authorize', {
+      method: 'POST',
+    }),
+  connectMistralSub: (redirect: string) =>
+    req<ModelAccounts>('/api/model-account/mistral-sub', { method: 'POST', body: JSON.stringify({ redirect }) }),
   disconnectModelAccount: (kind: ModelAccountKind) =>
     req<ModelAccounts>(`/api/model-account/${encodeURIComponent(kind)}`, { method: 'DELETE' }),
   setAgentModel: (kind: ModelAccountKind, model: string) =>
@@ -953,9 +1209,9 @@ export const api = {
   /** one turn that must call a tool, on `model` */
   testCustomProvider: (input: CustomProviderInput & { model: string; kind?: CustomProviderKind }) =>
     req<{ ok: true; model: string }>('/api/custom-providers/test', { method: 'POST', body: JSON.stringify(input) }),
-  imageModels: () => req<{ models: ImageModelStatus[] }>('/api/image-model'),
+  imageModels: () => req<ImageModels>('/api/image-model'),
   setImageModel: (model: string) =>
-    req<{ models: ImageModelStatus[] }>('/api/image-model', { method: 'PUT', body: JSON.stringify({ model }) }),
+    req<ImageModels>('/api/image-model', { method: 'PUT', body: JSON.stringify({ model }) }),
   addCard: (
     canvasId: string,
     title: string,
@@ -964,14 +1220,17 @@ export const api = {
     scope?: CardScope,
     runner?: RunnerPick,
   ) =>
-    req(`/api/canvases/${canvasId}/cards`, {
+    req<AgentTask & { submission?: 'queue' | 'retry' | 'existing' }>(`/api/canvases/${canvasId}/cards`, {
       method: 'POST',
-      body: JSON.stringify({ title, agents, attachments, scope, runner }),
+      body: JSON.stringify({ title, agents, attachments, scope, runner, requestId: nanoid() }),
     }),
   completeCard: (canvasId: string, cardId: string) =>
     req(`/api/canvases/${canvasId}/cards/${cardId}/done`, { method: 'POST' }),
   retryCard: (canvasId: string, cardId: string) =>
-    req(`/api/canvases/${canvasId}/cards/${cardId}/retry`, { method: 'POST' }),
+    req(`/api/canvases/${canvasId}/cards/${cardId}/retry`, {
+      method: 'POST',
+      body: JSON.stringify({ requestId: nanoid() }),
+    }),
   stopCard: (canvasId: string, cardId: string) =>
     req(`/api/canvases/${canvasId}/cards/${cardId}/stop`, { method: 'POST' }),
   /** x/y: where the comment was left, in frame design px */
@@ -1005,6 +1264,11 @@ export const api = {
   /** `mentions`: the people picked from the @ list, for names several share */
   replyComment: (commentId: string, text: string, mentions: string[] = []) =>
     req(`/api/comments/${commentId}/replies`, { method: 'POST', body: JSON.stringify({ text, mentions }) }),
+  editComment: (comment: ElementComment, text: string) =>
+    req<ElementComment>(`/api/comments/${comment.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ text, editedAt: comment.editedAt }),
+    }),
   resolveComment: (commentId: string) => req(`/api/comments/${commentId}/resolve`, { method: 'POST' }),
   /** who a comment on this canvas may @mention: owner, members, workspace members */
   canvasPeople: (canvasId: string) => req<CanvasPerson[]>(`/api/canvases/${canvasId}/people`),
@@ -1033,8 +1297,63 @@ export const api = {
     req<WorkspaceSummary>(`/api/workspaces/${id}`, { method: 'PATCH', body: JSON.stringify({ name }) }),
   setLibraryPublish: (id: string, libraryPublish: LibraryPublishPolicy) =>
     req<WorkspaceSummary>(`/api/workspaces/${id}`, { method: 'PATCH', body: JSON.stringify({ libraryPublish }) }),
+  /* the workspace's frame statuses; null goes back to the defaults */
+  setWorkspaceFrameStatuses: (id: string, statuses: readonly FrameStatus[] | null) =>
+    req<WorkspaceSummary>(`/api/workspaces/${id}/frame-statuses`, {
+      method: 'PUT',
+      body: JSON.stringify({ statuses }),
+    }),
   setLinkSharing: (id: string, linkSharing: LinkSharingPolicy) =>
     req<WorkspaceSummary>(`/api/workspaces/${id}`, { method: 'PATCH', body: JSON.stringify({ linkSharing }) }),
+  setApprovals: (id: string, approvals: ApprovalPolicy) =>
+    req<WorkspaceSummary>(`/api/workspaces/${id}`, { method: 'PATCH', body: JSON.stringify({ approvals }) }),
+  setPersonalCanvases: (id: string, personalCanvases: PersonalCanvasPolicy) =>
+    req<WorkspaceSummary>(`/api/workspaces/${id}`, { method: 'PATCH', body: JSON.stringify({ personalCanvases }) }),
+  /* folders: where a workspace's canvases sit, and who sees them */
+  listFolders: (workspaceId: string) => req<{ folders: FolderSummary[] }>(`/api/workspaces/${workspaceId}/folders`),
+  createFolder: (workspaceId: string, name: string, parentId?: string) =>
+    req<FolderSummary>(`/api/workspaces/${workspaceId}/folders`, {
+      method: 'POST',
+      body: JSON.stringify({ name, parentId: parentId ?? null }),
+    }),
+  getFolder: (workspaceId: string, folderId: string) =>
+    req<FolderDetail>(`/api/workspaces/${workspaceId}/folders/${folderId}`),
+  updateFolder: (workspaceId: string, folderId: string, patch: { name?: string; access?: FolderAccess }) =>
+    req<FolderDetail>(`/api/workspaces/${workspaceId}/folders/${folderId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  deleteFolder: (workspaceId: string, folderId: string) =>
+    req(`/api/workspaces/${workspaceId}/folders/${folderId}`, { method: 'DELETE' }),
+  /** share a top-level folder with a person or group at `role`; null stops sharing it with them */
+  setFolderGrant: (
+    workspaceId: string,
+    folderId: string,
+    principal: { principalType: PrincipalType; principalId: string },
+    role: FolderRole | null,
+  ) =>
+    req<FolderDetail>(`/api/workspaces/${workspaceId}/folders/${folderId}/grants`, {
+      method: 'PUT',
+      body: JSON.stringify({ ...principal, role }),
+    }),
+  /* user groups: named sets of a workspace's members that folders are shared with */
+  listGroups: (workspaceId: string) => req<{ groups: UserGroup[] }>(`/api/workspaces/${workspaceId}/groups`),
+  createGroup: (workspaceId: string, name: string) =>
+    req<UserGroup>(`/api/workspaces/${workspaceId}/groups`, { method: 'POST', body: JSON.stringify({ name }) }),
+  renameGroup: (workspaceId: string, groupId: string, name: string) =>
+    req<UserGroup>(`/api/workspaces/${workspaceId}/groups/${groupId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name }),
+    }),
+  deleteGroup: (workspaceId: string, groupId: string) =>
+    req(`/api/workspaces/${workspaceId}/groups/${groupId}`, { method: 'DELETE' }),
+  addGroupMember: (workspaceId: string, groupId: string, userId: string) =>
+    req<UserGroup>(`/api/workspaces/${workspaceId}/groups/${groupId}/members/${userId}`, {
+      method: 'PUT',
+      body: '{}',
+    }),
+  removeGroupMember: (workspaceId: string, groupId: string, userId: string) =>
+    req<UserGroup>(`/api/workspaces/${workspaceId}/groups/${groupId}/members/${userId}`, { method: 'DELETE' }),
   setWorkspaceSeats: (id: string, seats: number) =>
     req<WorkspaceSummary>(`/api/workspaces/${id}/billing/seats`, { method: 'PUT', body: JSON.stringify({ seats }) }),
   deleteWorkspace: (id: string) => req(`/api/workspaces/${id}`, { method: 'DELETE' }),
@@ -1113,9 +1432,16 @@ export interface AdminInstanceSettings {
     github: boolean
     apple: boolean
   }
-  workspaces: { id: string; name: string; memberCount: number }[]
+  workspaces: AdminWorkspace[]
   /** has an admin signed in through SSO yet? (the auto-redirect guard) */
   ssoAdminSignedIn: boolean
+}
+
+/** A workspace as the admin pickers list it. */
+export interface AdminWorkspace {
+  id: string
+  name: string
+  memberCount: number
 }
 
 /** Instance-admin surface. Every route 404s for non-admins, so a failure here
@@ -1133,6 +1459,13 @@ export const adminApi = {
     req<GuidelineVersion[]>(`/api/admin/guidelines/${encodeURIComponent(name)}/history`),
   setGuideline: (name: string, markdown: string, title?: string, kind?: GuidelineKind) =>
     putGuideline(`/api/admin/guidelines/${encodeURIComponent(name)}`, markdown, title, kind),
+  workspaces: () => req<AdminWorkspace[]>('/api/admin/workspaces'),
+  /** runs the workspace's own addMember: access, canvas list and seats follow at once */
+  addWorkspaceMember: (workspaceId: string, userId: string, role: 'admin' | 'member') =>
+    req<{ ok: true }>(`/api/admin/workspaces/${encodeURIComponent(workspaceId)}/members`, {
+      method: 'POST',
+      body: JSON.stringify({ userId, role }),
+    }),
   agentFeedback: (query: { kind?: AgentFeedbackKind; q?: string; before?: AdminAgentFeedback }) => {
     const params = new URLSearchParams()
     if (query.kind) params.set('kind', query.kind)

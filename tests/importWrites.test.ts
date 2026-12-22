@@ -4,7 +4,10 @@ import type { Actor, ServerMessage } from '../shared/types'
 /* persistence is not under test: what the canvas write entry does with an import's writes is.
    Frame rows are only counted, to show what an undone write never stored */
 const rows = vi.hoisted(() => ({ saved: [] as string[] }))
+/* access reads from the server's memory: there is no database here */
+vi.mock('../server/accessReads.ts', () => import('./memoryAccess.ts'))
 vi.mock('../server/db/persist.ts', () => ({
+  readTasks: async () => ({ tasks: [], feedback: [] }),
   saveTask: () => {},
   saveActivity: () => {},
   saveCanvas: () => {},
@@ -14,6 +17,7 @@ vi.mock('../server/db/persist.ts', () => ({
   saveFrameVersion: () => {},
   deleteFrame: () => {},
   frameWritePending: () => false,
+  componentWritePending: () => false,
   getFrameVersion: async () => undefined,
   saveToken: () => {},
   deleteToken: () => {},
@@ -22,6 +26,8 @@ vi.mock('../server/db/persist.ts', () => ({
   settleActorFrame: () => {},
   saveFeedback: () => {},
   saveComment: () => {},
+  readComments: async () => [],
+  hasOpenAgentComments: async () => false,
   saveCommentNow: async () => {},
   saveDecision: () => {},
   saveProposal: () => {},
@@ -179,7 +185,12 @@ describe('the element-id backfill command', () => {
     sent = []
     const request = openTransaction()
     const written = await request.run(() =>
-      runCanvasWrite(canvasId, { type: 'stamp-element-ids', frameId: frame.id, selectors: ['body > main > p'] }),
+      runCanvasWrite(canvasId, {
+        type: 'stamp-element-ids',
+        frameId: frame.id,
+        selectors: ['body > main > p'],
+        ids: ['abc123'],
+      }),
     )
     expect(written?.stamps).toEqual([{ id: expect.any(String) }])
     expect(sent).toEqual([])
@@ -196,7 +207,12 @@ describe('the element-id backfill command', () => {
     actions.appendFrameHtml(frame.id, '<main><p>one</p>', person, { start: true })
     const html = store.getFrame(frame.id)!.html
     expect(
-      await runCanvasWrite(canvasId, { type: 'stamp-element-ids', frameId: frame.id, selectors: ['body > main > p'] }),
+      await runCanvasWrite(canvasId, {
+        type: 'stamp-element-ids',
+        frameId: frame.id,
+        selectors: ['body > main > p'],
+        ids: ['abc123'],
+      }),
     ).toBeUndefined()
     expect(store.getFrame(frame.id)?.html).toBe(html)
   })

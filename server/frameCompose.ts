@@ -2,6 +2,7 @@ import {
   composeFrameHtml,
   sharedDependencies,
   sourceOf,
+  storedForm,
   type ComposeOptions,
   type FrameResources,
 } from '../shared/frameCompose.ts'
@@ -54,15 +55,7 @@ export function sourceHtml(canvasId: string, html: string): string {
 /** A prepared (composed) document as the store keeps it: its source, unless
  *  lean storage is switched off. */
 export function storedHtml(canvasId: string, composed: string): string {
-  return env.DOOP_LEAN_FRAME_STORAGE ? sourceHtml(canvasId, composed) : composed
-}
-
-/** Would storing `next` (already in stored form) change this frame? A frame still holding
- *  blocks from before lean storage is unchanged when its source is: a shared-style change
- *  is no reason to write it. */
-export function sameStored(canvasId: string, next: string, current: string): boolean {
-  if (next === current) return true
-  return env.DOOP_LEAN_FRAME_STORAGE && next === sourceHtml(canvasId, current)
+  return storedForm(composed, store.getCanvas(canvasId)?.components ?? [], env.DOOP_LEAN_FRAME_STORAGE)
 }
 
 /* Documents that are whole as given (a print shell, a component preview sheet):

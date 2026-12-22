@@ -2,7 +2,7 @@ import { DEFAULT_EXPORT_SCALE, exportPixelSize, fitExportScale, parseExportScale
 import { elementIdSelector, isElementId, MAX_LAYER_SELECTOR_CHARS } from '../shared/elementId.ts'
 import type { Frame } from '../shared/types.ts'
 import { env } from './env.ts'
-import { hasElementId } from './elementIds.ts'
+import { hasElementId } from '../shared/elementIds.ts'
 
 /**
  * One layer of a frame as an image: the frame rendered whole, then cut to
@@ -50,7 +50,8 @@ export interface LayerExportRequest {
 }
 
 export type LayerExport =
-  { ok: true; image_url: string; download_url: string; scale: number; note: string } | { ok: false; error: string }
+  | { ok: true; image_url: string; download_url: string; scale: number; note: string }
+  | { ok: false; error: string }
 
 /** The URLs `export_layer` hands back, after checking the layer can be
  *  named: a stamped id must be in the frame's saved HTML; a selector is

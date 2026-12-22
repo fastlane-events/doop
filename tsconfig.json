@@ -24,5 +24,22 @@
       "@/*": ["./src/*"]
     }
   },
-  "include": ["src", "server", "shared", "tests", "cli"]
+  "include": [
+    "src",
+    "server",
+    "shared",
+    "tests",
+    "addons/server",
+    "addons/src",
+    "addons/shared",
+    "addons/tests",
+    "addons/emails",
+    "addons/scripts/prod",
+    "cli",
+    "scripts/agent-eval",
+    "scripts/bench",
+    "scripts/bench-canvas",
+    "scripts/local",
+    "scripts/vite"
+  ]
 }

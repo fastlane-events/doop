@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { ZoomControls } from '../src/components/ZoomControls'
 import { useStore } from '../src/lib/store'
+import { useCamera } from '../src/lib/camera'
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
 /* The zoom pill's menu: a field to type a level, and the switches for what
@@ -14,7 +15,7 @@ let host: HTMLDivElement
 const onZoomTo = vi.fn()
 
 beforeEach(async () => {
-  useStore.setState({ viewport: { x: 0, y: 0, zoom: 1.5 } })
+  useCamera.setState({ viewport: { x: 0, y: 0, zoom: 1.5 } })
   host = document.createElement('div')
   document.body.append(host)
   root = createRoot(host)
@@ -89,4 +90,11 @@ it('switches the comment pins and remembers it', async () => {
   expect(useStore.getState().viewOptions.comments).toBe(false)
   expect(JSON.parse(localStorage.getItem('doop:view-options')!)).toMatchObject({ comments: false })
   useStore.getState().toggleViewOption('comments')
+})
+
+it('keeps the step buttons, and only them, out of PostHog rage clicks', () => {
+  const button = (label: string) => document.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!
+  expect(button('Zoom in').classList).toContain('ph-no-rageclick')
+  expect(button('Zoom out').classList).toContain('ph-no-rageclick')
+  expect(button('Zoom level').closest('.ph-no-rageclick')).toBeNull()
 })

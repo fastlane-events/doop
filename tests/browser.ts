@@ -1,20 +1,21 @@
 import { execFile } from 'node:child_process'
-import { cpSync, mkdtempSync, rmSync } from 'node:fs'
+import { cpSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
-import puppeteer, { type Browser, type Page, type Permission } from 'puppeteer-core'
+import puppeteer, { type Browser, type ElementHandle, type Frame, type Page, type Permission } from 'puppeteer-core'
 import { preview, type ProxyOptions } from 'vite'
 import { afterAll, afterEach, beforeAll, expect, inject } from 'vitest'
 import { findBrowserPath, launchBrowser } from '../server/screenshot.ts'
 
 /**
  * Shared rig for the tests that drive a real Chromium: ONE browser and ONE
- * server for the fixtures, started by tests/globalSetup.ts before any worker
- * runs.
+ * server for the fixtures, started by tests/globalSetup.browser.ts before any
+ * worker runs.
  *
  * The server hands out a production build of the fixtures (and of the app's
- * own index.html), made once per run by tests/fixtures.vite.config.ts. A page
+ * own index.html), made by tests/fixtures.vite.config.ts once per run, and
+ * kept between local runs while nothing it is made from changes. A page
  * is a few bundled files, so a load costs much the same on a 2-vCPU CI runner
  * as it does here, and it is the code that ships. A dev server would serve
  * the app as hundreds of unbundled modules, a second or two per load on CI,
@@ -29,8 +30,9 @@ import { findBrowserPath, launchBrowser } from '../server/screenshot.ts'
 
 declare module 'vitest' {
   interface ProvidedContext {
-    /** null when no Chromium is installed; every browser test skips then */
-    browserRig: { wsEndpoint: string; fixtureOrigin: string; builtDir: string } | null
+    /** null when no Chromium is installed; unset outside the browser projects
+     *  (vite.config.ts), which only take files named *.browser.test.ts */
+    browserRig?: { wsEndpoint: string; fixtureOrigin: string; builtDir: string } | null
   }
 }
 
@@ -54,29 +56,24 @@ const NAVIGATION_TIMEOUT_MS = 30_000
 const STEP_TIMEOUT_MS = 15_000
 
 /**
- * Build every fixture and the app into a fresh directory outside the tree.
- * Vite runs as its own process because a production build is decided by
- * NODE_ENV, which vitest has already set to `test` in this one. What the
- * fixtures fetch by path at run time (a stylesheet, an image) is not part of
- * the bundle, so those files are copied next to the built pages.
+ * Build every fixture and the app into `dir`, outside the tree (the run's
+ * setup picks it and keeps it between local runs: keptBuild() in
+ * tests/globalSetup.server.ts). Vite runs as its own process because a
+ * production build is decided by NODE_ENV, which vitest has already set to
+ * `test` in this one. What the fixtures fetch by path at run time (a
+ * stylesheet, an image) is not part of the bundle, so those files are copied
+ * next to the built pages.
  */
-async function buildFixtures(): Promise<string> {
-  const dir = mkdtempSync(path.join(tmpdir(), 'doop-test-fixtures-'))
-  try {
-    await promisify(execFile)(
-      process.execPath,
-      ['node_modules/vite/bin/vite.js', 'build', '--config', 'tests/fixtures.vite.config.ts', '--outDir', dir],
-      { env: { ...process.env, NODE_ENV: 'production' } },
-    )
-    cpSync(FIXTURES, path.join(dir, FIXTURES), {
-      recursive: true,
-      filter: (source) => !/\.(html|ts)$/.test(source),
-    })
-    return dir
-  } catch (error) {
-    rmSync(dir, { recursive: true, force: true })
-    throw error
-  }
+export async function buildFixtures(dir: string): Promise<void> {
+  await promisify(execFile)(
+    process.execPath,
+    ['node_modules/vite/bin/vite.js', 'build', '--config', 'tests/fixtures.vite.config.ts', '--outDir', dir],
+    { env: { ...process.env, NODE_ENV: 'production' } },
+  )
+  cpSync(FIXTURES, path.join(dir, FIXTURES), {
+    recursive: true,
+    filter: (source) => !/\.(html|ts)$/.test(source),
+  })
 }
 
 export interface BuiltServer {
@@ -93,7 +90,7 @@ export interface BuiltServer {
  */
 export async function serveBuilt(
   proxy?: Record<string, ProxyOptions>,
-  builtDir = rig().builtDir,
+  builtDir = browserRig().builtDir,
 ): Promise<BuiltServer> {
   const server = await preview({
     configFile: false,
@@ -115,22 +112,22 @@ export interface BrowserRig {
   close(): Promise<void>
 }
 
-/** Launch the browser and build and serve the fixtures, then load one page so
- *  the browser's first render is behind it before tests start. */
-export async function startBrowserRig(): Promise<BrowserRig | null> {
+/** Launch the browser and serve the fixtures `built` builds (or finds built),
+ *  then load one page so the browser's first render is behind it before tests
+ *  start. The built folder is the caller's to remove. */
+export async function startBrowserRig(built: () => Promise<string>): Promise<BrowserRig | null> {
   if (!findBrowserPath()) return null
-  const [launched, built] = await Promise.allSettled([launchBrowser(COLD_START_MS), buildFixtures()])
+  const [launched, building] = await Promise.allSettled([launchBrowser(COLD_START_MS), built()])
   const browser = launched.status === 'fulfilled' ? launched.value : null
-  const builtDir = built.status === 'fulfilled' ? built.value : null
+  const builtDir = building.status === 'fulfilled' ? building.value : null
   let server: BuiltServer | null = null
   const close = async () => {
     await browser?.close()
     await server?.close()
-    if (builtDir) rmSync(builtDir, { recursive: true, force: true })
   }
   try {
     if (!browser || !builtDir)
-      throw launched.status === 'rejected' ? launched.reason : (built as PromiseRejectedResult).reason
+      throw launched.status === 'rejected' ? launched.reason : (building as PromiseRejectedResult).reason
     server = await serveBuilt(undefined, builtDir)
     const fixtureOrigin = `${server.origin}/`
     await warmBrowser(browser, fixtureOrigin)
@@ -154,6 +151,12 @@ async function warmBrowser(browser: Browser, origin: string): Promise<void> {
   }
 }
 
+/** Where a test writes a screenshot for a person to look at: the system's temp directory (`/tmp`
+ *  on Linux), which exists on every platform, where a literal `/tmp` does not on Windows. */
+export function screenshotPath(name: string): string {
+  return path.join(tmpdir(), name)
+}
+
 /** What a test file drives: pages in its own context of the shared browser. */
 export interface TestBrowser {
   newPage(): Promise<Page>
@@ -163,14 +166,19 @@ export interface TestBrowser {
   close(): Promise<void>
 }
 
-function rig(): { wsEndpoint: string; fixtureOrigin: string; builtDir: string } {
+/** The run's shared Chromium and built fixtures (tests/globalSetup.browser.ts). */
+export function browserRig(): { wsEndpoint: string; fixtureOrigin: string; builtDir: string } {
   const provided = inject('browserRig')
-  if (!provided) throw new Error('no browser rig: tests/globalSetup.ts found no Chromium')
+  if (provided === undefined)
+    throw new Error(
+      'no browser rig in this project: a test file that drives Chromium must be named *.browser.test.ts (see vite.config.ts)',
+    )
+  if (!provided) throw new Error('no browser rig: tests/globalSetup.browser.ts found no Chromium')
   return provided
 }
 
 export async function openBrowser(): Promise<TestBrowser> {
-  const { wsEndpoint, fixtureOrigin } = rig()
+  const { wsEndpoint, fixtureOrigin } = browserRig()
   const browser = await puppeteer.connect({ browserWSEndpoint: wsEndpoint })
   const context = await browser.createBrowserContext()
   return {
@@ -249,7 +257,7 @@ export function pagePerTest(options: { permissions?: Permission[] } = {}): TestP
     /* a page Chromium lost can no longer be closed politely (closing the
        context at the end of the file takes it); every other page of the test
        still closes here, so nothing of it runs on into the next test */
-    await Promise.all(pages.map((page) => (page.isClosed() || crashed.has(page) ? undefined : page.close())))
+    await Promise.all(pages.filter((page) => !page.isClosed() && !crashed.has(page)).map((page) => page.close()))
     expect([...crashed.values()], 'Chromium lost a page during this test').toEqual([])
   })
 
@@ -270,5 +278,138 @@ export function pagePerTest(options: { permissions?: Permission[] } = {}): TestP
 
 /** URL of a page in tests/fixtures on the shared fixture server. */
 export function fixtureUrl(file: string): string {
-  return `${rig().fixtureOrigin}${FIXTURES}/${file}`
+  return `${browserRig().fixtureOrigin}${FIXTURES}/${file}`
+}
+
+/*
+ * Waits on what a frame document says instead of a fixed pause. A frame's
+ * runtime handles its messages in order, and what it posts to the page's
+ * window reaches the page in the order it posted it, so an answer to a request
+ * sent now comes after everything the frame posted to the window before: the
+ * replies to what the page asked earlier, and what the frame reported on its
+ * own. What the frame sends over the editor's private port (text-edit saves,
+ * relayed keys, `settled`) is a separate channel, not ordered against these.
+ */
+
+/** For fixtures with every frame on screen. While Chromium captures the stage
+ *  to sharpen the frames, a pointer event can hit the stage instead of its
+ *  contents. Wait for the new density as well as the end of the transition,
+ *  since the transition may not have started when the frames first appear. */
+export async function waitForFrameZoom(page: Page, frameCount: number): Promise<void> {
+  await page.waitForFunction(
+    (count) => {
+      const stage = document.querySelector<HTMLElement>('.stage')!
+      const density = Math.ceil(Number(stage.style.getPropertyValue('--zoom')))
+      const docs = [...document.querySelectorAll<HTMLIFrameElement>('iframe[data-doop-frame]')]
+      return (
+        docs.length === count &&
+        docs.every((el) => Number(el.style.zoom || 1) === density) &&
+        !stage.matches(':active-view-transition')
+      )
+    },
+    { timeout: 10_000 },
+    frameCount,
+  )
+}
+
+/** Two animation frames in the page: React has committed the last change and run its effects. */
+export function nextFrames(page: Page): Promise<void> {
+  return page.evaluate(
+    () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+  )
+}
+
+/**
+ * Resolves once the frame document in `iframe` (a CSS selector) has answered a
+ * read-only request, with two animation frames on either side: the ones before
+ * let the page send what the last change asks of the frame, the ones after let
+ * it draw what came back. For a check that nothing (more) came of an action.
+ */
+export async function frameBarrier(page: Page, iframe = 'iframe'): Promise<void> {
+  await nextFrames(page)
+  await page.evaluate(async (selector) => {
+    const win = document.querySelector<HTMLIFrameElement>(selector)?.contentWindow
+    if (!win) throw new Error(`frameBarrier: no frame at ${selector}`)
+    const reqId = `barrier-${Math.random().toString(36).slice(2)}`
+    await new Promise<void>((resolve, reject) => {
+      /* the runtime answers with the root's fill and changes nothing; a document still loading has
+         no runtime listening yet, so the request goes again until one answers */
+      const ask = () => win.postMessage({ type: 'doop:root-fill', reqId }, '*')
+      const again = setInterval(ask, 50)
+      const giveUp = setTimeout(() => {
+        done()
+        reject(new Error(`frameBarrier: the frame at ${selector} never answered`))
+      }, 10_000)
+      function done() {
+        clearInterval(again)
+        clearTimeout(giveUp)
+        removeEventListener('message', answered)
+      }
+      function answered(event: MessageEvent) {
+        if (event.source !== win || (event.data as { reqId?: unknown } | null)?.reqId !== reqId) return
+        done()
+        resolve()
+      }
+      addEventListener('message', answered)
+      ask()
+    })
+  }, iframe)
+  await nextFrames(page)
+}
+
+/**
+ * Arms a wait for the next hit-test answer (`doop:probe-result`) from the
+ * frame in `iframe`: a click picks what is under it with a probe once its
+ * double-click wait is over. Arm it before the click; the function it returns
+ * resolves two animation frames after the page has taken the answer.
+ */
+export async function nextProbeAnswer(page: Page, iframe: string): Promise<() => Promise<void>> {
+  const key = `probeAnswer-${Math.random().toString(36).slice(2)}`
+  await page.evaluate(
+    (selector, key) => {
+      const win = document.querySelector<HTMLIFrameElement>(selector)?.contentWindow
+      if (!win) throw new Error(`nextProbeAnswer: no frame at ${selector}`)
+      /* added after the app's own listener, so the app has the answer first */
+      ;(window as unknown as Record<string, Promise<void>>)[key] = new Promise<void>((resolve) => {
+        addEventListener('message', function answered(event) {
+          if (event.source !== win || (event.data as { type?: unknown } | null)?.type !== 'doop:probe-result') return
+          removeEventListener('message', answered)
+          resolve()
+        })
+      })
+    },
+    iframe,
+    key,
+  )
+  return async () => {
+    await page.evaluate((key) => (window as unknown as Record<string, Promise<void>>)[key], key)
+    await nextFrames(page)
+  }
+}
+
+/**
+ * The document of the canvas frame in text editing (the one titled `title`,
+ * when given). The canvas outlines the edited text once the frame has started
+ * the edit and reported the element it is in, so by then its edit style is in.
+ */
+export async function editingFrame(page: Page, title?: string): Promise<Frame> {
+  const found = await page.waitForFunction(
+    (title) => {
+      for (const outline of document.querySelectorAll('[data-editing-outline]')) {
+        /* the outline is drawn over the frame, beside its document: up to the frame that holds both */
+        let host = outline.parentElement
+        while (host && !host.querySelector('iframe')) host = host.parentElement
+        const iframe = host?.querySelector('iframe')
+        if (iframe && (title === null || iframe.title === title)) return iframe
+      }
+      return null
+    },
+    {},
+    title ?? null,
+  )
+  const iframe = found.asElement() as ElementHandle<HTMLIFrameElement> | null
+  if (!iframe) throw new Error('editingFrame: no frame under the editing outline')
+  const frame = await iframe.contentFrame()
+  if (!(await frame.$('style[data-v-edit]'))) throw new Error('editingFrame: the outlined frame is not in text editing')
+  return frame
 }

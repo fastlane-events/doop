@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from 'react'
-import { navigate } from '../App'
+import { navigate } from '../lib/navigate'
 import { api } from '../lib/api'
 import { useT } from '../lib/i18n'
 import { useStore } from '../lib/store'
@@ -13,7 +13,7 @@ import { Note } from './ui/note'
 import { Step, Steps } from './ui/steps'
 
 /** What to hand the person's own agent: the tools find the cards. */
-export function repoCardsPrompt(canvasId: string, origin: string): string {
+function repoCardsPrompt(canvasId: string, origin: string): string {
   return `On my Doop canvas ${origin}/c/${canvasId} (canvas_id ${canvasId}), take the queued GitHub import cards with take_repo_cards and build each one.`
 }
 
@@ -28,6 +28,7 @@ const LAUNCH_ICONS: Record<AgentLaunchKind, AppIconBrand> = {
   chatgpt: 'openai',
   cursor: 'cursor',
   codex: 'codex',
+  vibe: 'mistral',
   other: 'mcp',
 }
 

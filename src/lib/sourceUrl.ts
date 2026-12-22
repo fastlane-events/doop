@@ -5,7 +5,7 @@ let pending: Promise<string | null> | null = null
 
 /** DOOP_SOURCE_URL as the server reports it on the public /api/oidc-config —
  *  the one config endpoint the signed-out app reads too. null = unset. */
-export function loadSourceUrl(): Promise<string | null> {
+function loadSourceUrl(): Promise<string | null> {
   pending ??= fetch('/api/oidc-config')
     .then((res) => (res.ok ? res.json() : {}))
     .then((config: { sourceUrl?: string }) => config.sourceUrl ?? null)

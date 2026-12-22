@@ -60,8 +60,8 @@ export const canvas = {
   },
   cardsQueued: { one: '{count} card queued — Doop is on it', other: '{count} cards queued — Doop is on it' },
   cardsQueuedPlan: {
-    one: '{count} card queued — your desktop’s Claude is on it',
-    other: '{count} cards queued — your desktop’s Claude is on it',
+    one: '{count} card queued — your desktop app is on it',
+    other: '{count} cards queued — your desktop app is on it',
   },
   cardsQueuedPlanOffline: {
     one: '{count} card queued — it starts when your desktop app is back online',
@@ -291,4 +291,10 @@ export const canvas = {
   errStartInstall: 'could not start the GitHub install',
   errConnectRepo: 'could not connect the repository',
   errAnalysis: 'repository analysis failed',
+  showPrintGuides: 'Show print guides',
+  hidePrintGuides: 'Hide print guides',
+  revokeKeyFailed: 'Couldn’t revoke the key, so it still works. Please try again.',
+  copyFailedShort: 'Failed',
+  createKeyFailed: 'Couldn’t create the key. Please try again.',
+  disconnectRepoFailed: 'Couldn’t disconnect the repository. Please try again.',
 } as const

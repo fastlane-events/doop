@@ -1,5 +1,4 @@
-import { beforeAll, expect, it, vi } from 'vitest'
-import type { drizzle as pgliteDrizzle } from 'drizzle-orm/pglite'
+import { expect, it, vi } from 'vitest'
 import { eq } from 'drizzle-orm'
 import type { AgentTask, TaskFeedback } from '../shared/types.ts'
 import { db } from '../server/db/index.ts'
@@ -9,22 +8,17 @@ import * as t from '../server/db/schema.ts'
    what the next write says: a feedback row is saved with its reply and then
    again with its completion, back to back. */
 vi.mock('../server/db/index.ts', async () => {
-  const { PGlite } = await import('@electric-sql/pglite')
+  const { migratedPglite } = await import('./support/pgliteSnapshot.ts')
   const { drizzle } = await import('drizzle-orm/pglite')
   const schema = await import('../server/db/schema.ts')
-  return { db: drizzle(new PGlite(), { schema }) }
+  return { db: drizzle(await migratedPglite(), { schema }) }
 })
 
 const persist = await import('../server/db/persist.ts')
 
 const CANVAS = 'canvas-1'
 
-beforeAll(async () => {
-  const { migrate } = await import('drizzle-orm/pglite/migrator')
-  await migrate(db as unknown as ReturnType<typeof pgliteDrizzle>, { migrationsFolder: 'server/db/migrations' })
-})
-
-it('keeps a card’s answer across a reload', async () => {
+it('keeps a card’s answer and its model across a reload', async () => {
   const card: AgentTask = {
     id: 'card-1',
     agentName: 'Doop',
@@ -35,13 +29,16 @@ it('keeps a card’s answer across a reload', async () => {
     claimedAt: 2,
   }
   persist.saveTask(CANVAS, card)
-  persist.saveTask(CANVAS, { ...card, reply: 'Softened the hero.', endedAt: 3 })
+  persist.saveTask(CANVAS, { ...card, reply: 'Softened the hero.', ranOn: 'Doop (claude-sonnet-5)', endedAt: 3 })
   await vi.waitFor(async () => {
     const [row] = await db.select().from(t.tasks).where(eq(t.tasks.id, card.id))
     expect(row?.endedAt).toBe(3)
   })
-  const { tasks } = await persist.hydrate()
-  expect(tasks.get(CANVAS)?.find((x) => x.id === card.id)?.reply).toBe('Softened the hero.')
+  const { tasks } = await persist.readTasks(CANVAS)
+  expect(tasks.find((x) => x.id === card.id)).toMatchObject({
+    reply: 'Softened the hero.',
+    ranOn: 'Doop (claude-sonnet-5)',
+  })
 })
 
 it('a reply saved just before completion leaves the feedback completed', async () => {
@@ -64,7 +61,7 @@ it('a reply saved just before completion leaves the feedback completed', async (
     const [row] = await db.select().from(t.feedback).where(eq(t.feedback.id, feedback.id))
     expect(row).toMatchObject({ completedAt: 6, reply: 'Switched the accent to blue.' })
   })
-  const restored = (await persist.hydrate()).feedback.get(CANVAS)?.find((f) => f.id === feedback.id)
+  const restored = (await persist.readTasks(CANVAS)).feedback.find((f) => f.id === feedback.id)
   expect(restored).toMatchObject({ completedAt: 6, reply: 'Switched the accent to blue.' })
   expect(restored?.failedAt).toBeUndefined()
 })
@@ -99,7 +96,18 @@ it('deleting a canvas waits for its queued writes, so no row comes back', async 
     expect([...tasks, ...feedbackRows]).toEqual([])
   })
   /* and stays gone once every queued write has had its turn */
-  await new Promise((resolve) => setTimeout(resolve, 50))
+  await persist.settleWrites(() => undefined)
   expect(await db.select().from(t.feedback).where(eq(t.feedback.canvasId, canvasId))).toEqual([])
   expect(await db.select().from(t.tasks).where(eq(t.tasks.canvasId, canvasId))).toEqual([])
+})
+
+it('finds the canvases whose agent comment waits for an agent, without opening them', async () => {
+  const row = { snippet: '', fromName: 'Kevin', text: '@Doop make it calmer', at: 1, forAgent: true }
+  await db.insert(t.comments).values([
+    { ...row, id: 'waiting', canvasId: 'canvas-waiting' },
+    { ...row, id: 'taken', canvasId: 'canvas-taken', claimedBy: 'Doop' },
+    { ...row, id: 'note', canvasId: 'canvas-note', forAgent: false },
+  ])
+  const ids = ['canvas-waiting', 'canvas-taken', 'canvas-note']
+  expect([...(await persist.canvasesWithWaitingComments(ids))]).toEqual(['canvas-waiting'])
 })

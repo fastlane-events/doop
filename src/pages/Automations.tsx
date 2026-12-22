@@ -3,13 +3,15 @@ import type { CanvasMeta } from '../../shared/types'
 import { AGENT_ROLES, roleById } from '../../shared/agents'
 import {
   AUTOMATION_EXAMPLES,
+  exampleTrigger,
   incompleteReason,
   type Automation,
   type AutomationExample,
   type Step,
 } from '../../shared/automations'
+import { formatPostHogReading, pagePath } from '../../shared/posthogAutomation'
 import { api } from '../lib/api'
-import { navigate } from '../App'
+import { navigate } from '../lib/navigate'
 import { posthog } from '../lib/posthog'
 import { AppRail, railLayout } from '../components/AppRail'
 import {
@@ -21,7 +23,9 @@ import {
   exampleBlurb,
   exampleName,
   formatRunTime,
+  metricLabel,
   scheduleText,
+  watchOf,
 } from '../components/AutomateShell'
 import { FrameThumb } from '../components/FramePreview'
 import { RoleMark } from '../components/RoleMark'
@@ -46,7 +50,7 @@ import { cn } from '@/lib/utils'
 import { useT, type Translate } from '@/lib/i18n'
 
 /** The browser's zone — what "Monday 09:00" means to the person setting it up. */
-export function localTimeZone(): string {
+function localTimeZone(): string {
   try {
     return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
   } catch {
@@ -57,6 +61,12 @@ export function localTimeZone(): string {
 /** "every Monday 09:00" — the schedule as the list rows say it */
 function everyLine(t: Translate, a: Automation): string {
   if (a.trigger.type === 'approval') return t('automations.whenApprovedLower')
+  if (a.trigger.type === 'posthog')
+    return t('automations.whenPosthogLower', {
+      reading: metricLabel(t, a.trigger.metric),
+      page: pagePath(a.trigger.url),
+      line: formatPostHogReading(a.trigger.metric, a.trigger.threshold),
+    })
   return scheduleText(t, a.schedule, true)
 }
 
@@ -92,7 +102,7 @@ export function Automations() {
       const created = example
         ? await api.createAutomation({
             name: example.name,
-            trigger: example.trigger === 'approval' ? { type: 'approval', canvasId: '' } : { type: 'schedule' },
+            trigger: exampleTrigger(example),
             schedule: { ...example.schedule, tz },
             steps: example.steps.map((s, i) => ({ ...s, id: `s${i + 1}`, canvasId: '' }) as Step),
           })
@@ -165,7 +175,7 @@ export function Automations() {
                   <>
                     <ClockTile size={36} />
                     <span className="h-px w-[22px] bg-ink-ghost" aria-hidden />
-                    <MetaTile size={36} className="border border-line bg-surface" />
+                    <MetaTile size={36} />
                     <span className="h-px w-[22px] bg-ink-ghost" aria-hidden />
                     <span className="grid size-9 place-items-center rounded-pill border border-line bg-surface text-ink">
                       <GridIcon />
@@ -213,7 +223,7 @@ export function Automations() {
                     />
                     <div className="flex min-w-0 items-center gap-2.5">
                       {first?.type === 'pull' ? (
-                        <MetaTile size={24} className="border border-line bg-surface" />
+                        <PullMark provider={first.provider} size={24} />
                       ) : first?.type === 'slack' || first?.type === 'linear' ? (
                         <PullMark provider={first.type} size={24} />
                       ) : first?.type === 'agent' ? (
@@ -289,7 +299,9 @@ export function Automations() {
                           ? t('automations.paused')
                           : a.trigger.type === 'approval' && !incompleteReason(a.steps, a.trigger)
                             ? t('automations.onApproval')
-                            : t('automations.finishSetup')}
+                            : watchOf(a.trigger) && !incompleteReason(a.steps, a.trigger)
+                              ? t('automations.watching')
+                              : t('automations.finishSetup')}
                     </span>
                     <DropdownMenu>
                       <DropdownMenuTrigger asChild>
@@ -334,7 +346,7 @@ export function Automations() {
 
 /** The example cards: a chain of marks, a name, one line, the schedule and
  *  "Use". The editor's empty slot shows the same set as compact rows. */
-export function Examples({ onUse, busy }: { onUse: (example: AutomationExample) => void; busy?: boolean }) {
+function Examples({ onUse, busy }: { onUse: (example: AutomationExample) => void; busy?: boolean }) {
   const t = useT()
   return (
     <section className="mt-[30px]">
@@ -347,11 +359,15 @@ export function Examples({ onUse, busy }: { onUse: (example: AutomationExample) 
             className="group flex flex-col gap-2 rounded-card border border-line bg-surface px-4 pb-3.5 pt-4 shadow-card transition-[translate,border-color] duration-150 hover:-translate-y-[3px] hover:border-ink-faint"
             onClick={() => !busy && onUse(e)}
           >
-            <StepChain steps={e.steps} size={26} approval={e.trigger === 'approval'} />
+            <StepChain steps={e.steps} size={26} approval={e.trigger === 'approval'} watch={watchOf(e.trigger)} />
             <b className="mt-1 text-copy font-semibold">{exampleName(t, e)}</b>
             <span className="text-body text-ink-soft">{exampleBlurb(t, e)}</span>
             <div className="mt-auto flex items-center pt-1.5 text-caption text-ink-faint">
-              {e.trigger === 'approval' ? t('automations.whenApproved') : scheduleText(t, e.schedule)}
+              {e.trigger === 'approval'
+                ? t('automations.whenApproved')
+                : e.trigger === 'posthog'
+                  ? t('automations.whenPosthog')
+                  : scheduleText(t, e.schedule)}
               <b className="ml-auto inline-flex items-center gap-1 font-sans text-body font-semibold text-ink group-hover:text-accent-ink">
                 {t('automations.use')}
                 <ArrowRightIcon size={14} />

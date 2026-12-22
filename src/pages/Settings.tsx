@@ -1,5 +1,5 @@
-import { useState } from 'react'
-import { navigate } from '../App'
+import { useUrlParam } from '../hooks/use-url-param'
+import { navigate } from '../lib/navigate'
 import { useT, type PlainMessageKey } from '../lib/i18n'
 import { ModelAccountPanel } from '../components/ModelAccount'
 import { ImageModelCard } from '../components/ImageModelCard'
@@ -10,12 +10,13 @@ import { PlanSettings } from '../components/PlanSettings'
 import { AppearanceSettings } from '../components/AppearanceSettings'
 import { GeneralSettings } from '../components/GeneralSettings'
 import { AgentKeys } from '../components/AgentKeys'
+import { ConnectedAgents } from '../components/ConnectedAgents'
 import { Webhooks } from '../components/Webhooks'
 import { FontLibrary } from '../components/FontLibrary'
 import { CustomAgents } from '../components/CustomAgents'
 import { Skills } from '../components/Skills'
 import { AccountMenu } from '../components/DashShell'
-import { railLayout } from '../components/AppRail'
+import { RailFooter, railLayout } from '../components/AppRail'
 import {
   BellIcon,
   ChevronLeftIcon,
@@ -58,13 +59,7 @@ const panes: Record<Pane, { title: PlainMessageKey; blurb: PlainMessageKey }> = 
 }
 
 function isPane(value: string | null): value is Pane {
-  return value !== null && value in panes
-}
-
-/** ?pane= deep-links a section — the connect modal sends people to ?pane=keys. */
-function initialPane(): Pane {
-  const pane = new URLSearchParams(location.search).get('pane')
-  return isPane(pane) ? pane : 'agent'
+  return value !== null && Object.hasOwn(panes, value)
 }
 
 /**
@@ -79,7 +74,7 @@ function initialPane(): Pane {
 export function Settings() {
   /* the sub-nav switches panes rather than scrolling to an anchor — on a page
      this short an anchor jump looks like nothing happened */
-  const [pane, setPane] = useState<Pane>(initialPane)
+  const [pane, setPane] = useUrlParam('pane', { defaultValue: 'general', validate: isPane })
   const t = useT()
   const { allowance, refresh } = useAllowance()
   const left = allowance ? Math.max(0, allowance.limit - allowance.used) : null
@@ -179,9 +174,7 @@ export function Settings() {
             {t('settings.fontsTitle')}
           </DashNavItem>
         </nav>
-        <div className="mt-auto flex items-center gap-2.5 px-1 pt-4">
-          <AccountMenu face side="top" align="start" />
-        </div>
+        <RailFooter />
       </DashSidebar>
 
       <DashMain className="[background:var(--paper)]">
@@ -260,7 +253,10 @@ export function Settings() {
           ) : pane === 'fonts' ? (
             <FontLibrary />
           ) : pane === 'keys' ? (
-            <AgentKeys />
+            <>
+              <AgentKeys />
+              <ConnectedAgents />
+            </>
           ) : pane === 'webhooks' ? (
             <Webhooks />
           ) : pane === 'account' ? (

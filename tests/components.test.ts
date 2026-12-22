@@ -16,10 +16,10 @@ import * as actions from '../server/actions.ts'
 import * as propagation from '../server/propagation.ts'
 import { blankComponent, contextFor } from '../server/components.ts'
 import { compactDocument } from '../server/componentEngine.ts'
-import { findComponentCandidates } from '../server/componentActions.ts'
-import { COMPONENT_ATTR, INSTANCE_ATTR } from '../shared/components.ts'
+import { changeInstances, instancesIn, findComponentCandidates } from '../server/componentActions.ts'
 import { renderedHtml } from './rendered.ts'
 import type { Actor } from '../shared/types.ts'
+import { DOOP_ATTR } from '../shared/doopAttrs.ts'
 
 const actor = { name: 'Tester', kind: 'user', color: '#000', clientId: 'x' } as unknown as Actor
 
@@ -47,7 +47,7 @@ function setup() {
     mainFrame.id,
     {
       html: doc(
-        `<main class="page"><button class="btn" ${COMPONENT_ATTR}="${def.id}"><span class="icon" data-doop-if="icon">★</span><span class="label" data-doop-prop="label">Buy now</span></button></main>`,
+        `<main class="page"><button class="btn" ${DOOP_ATTR.component}="${def.id}"><span class="icon" data-doop-if="icon">★</span><span class="label" data-doop-prop="label">Buy now</span></button></main>`,
         BUTTON_CSS,
       ),
     },
@@ -65,7 +65,7 @@ describe('a main element', () => {
     const { canvas, def } = setup()
     const saved = current(canvas.id, def.id)
     expect(saved.rev).toBe(1)
-    expect(saved.template).not.toContain(COMPONENT_ATTR)
+    expect(saved.template).not.toContain(DOOP_ATTR.component)
     expect(saved.template).toContain('data-doop-part')
     expect(saved.props.map((p) => p.name).sort()).toEqual(['icon', 'label', 'tone'])
     expect(saved.css).toContain('.btn')
@@ -77,20 +77,48 @@ describe('a main element', () => {
     expect(saved.css).toContain(':hover')
     /* the frame's inherited type goes along */
     expect(saved.css).toContain('font-family: Inter')
-    expect(saved.css).toContain(`[${INSTANCE_ATTR}="${def.id}"]`)
+    expect(saved.css).toContain(`[${DOOP_ATTR.instance}="${def.id}"]`)
   })
 
   it('copied elsewhere is an instance, not a second main', () => {
     const { canvas, def, mainFrame, page } = setup()
     const mainHtml = /<button[\s\S]*<\/button>/.exec(framed(mainFrame.id))![0]
     actions.updateFrame(page.id, { html: doc(mainHtml) }, actor)
-    expect(framed(page.id)).toContain(`${INSTANCE_ATTR}="${def.id}"`)
-    expect(framed(page.id)).not.toContain(`${COMPONENT_ATTR}="`)
+    expect(framed(page.id)).toContain(`${DOOP_ATTR.instance}="${def.id}"`)
+    expect(framed(page.id)).not.toContain(`${DOOP_ATTR.component}="`)
     expect(current(canvas.id, def.id).mainFrameId).toBe(mainFrame.id)
   })
 })
 
 describe('<doop-use>', () => {
+  it('assigns a repeated occurrence a fresh ID on write, keeping both values and the original anchor', () => {
+    const { canvas, page } = setup()
+    const html = doc(
+      '<doop-use component="Button" id="abc123" label="One"></doop-use><doop-use component="Button" id="abc123" label="Two"></doop-use>',
+    )
+    actions.updateFrame(page.id, { html }, actor)
+    const ids = () => instancesIn(store.getFrame(page.id)!).map((i) => i.instance_id)
+    const before = ids()
+    expect(before).toEqual(['abc123', expect.stringMatching(/^[a-z0-9]{6}$/)])
+    expect(before[1]).not.toBe('abc123')
+    changeInstances(canvas.id, page.id, [{ instanceId: before[1]!, props: { label: 'Three' } }], actor)
+    expect(ids()).toEqual(before)
+    expect(framed(page.id)).toContain('>One</span>')
+    expect(framed(page.id)).toContain('>Three</span>')
+  })
+
+  it('rejects an ambiguous target in a preexisting row without writing either copy', () => {
+    const { canvas, page } = setup()
+    actions.updateFrame(page.id, { html: doc('<doop-use component="Button" id="abc123"></doop-use>') }, actor)
+    const copy = /<button[\s\S]*<\/button>/.exec(framed(page.id))![0]
+    const held = doc(copy + copy)
+    store.updateFrame(page.id, { html: held }, 'Tester')
+    expect(() => changeInstances(canvas.id, page.id, [{ instanceId: 'abc123', detach: true }], actor)).toThrow(
+      /Multiple instances/,
+    )
+    expect(store.getFrame(page.id)!.html).toBe(held)
+  })
+
   it('expands to full markup with props, enum on the root and CSS in the head', () => {
     const { def, page } = setup()
     actions.updateFrame(
@@ -135,7 +163,7 @@ describe('<doop-use>', () => {
       mainFrame.id,
       {
         html: doc(
-          `<table><tbody><tr ${COMPONENT_ATTR}="${row.id}"><td data-doop-prop="cell">x</td></tr></tbody></table>`,
+          `<table><tbody><tr ${DOOP_ATTR.component}="${row.id}"><td data-doop-prop="cell">x</td></tr></tbody></table>`,
         ),
       },
       actor,
@@ -232,7 +260,7 @@ describe('propagation', () => {
       cardFrame.id,
       {
         html: doc(
-          `<div class="card" ${COMPONENT_ATTR}="${card.id}"><h2>Title</h2><doop-use component="Button" label="Inside"></doop-use></div>`,
+          `<div class="card" ${DOOP_ATTR.component}="${card.id}"><h2>Title</h2><doop-use component="Button" label="Inside"></doop-use></div>`,
         ),
       },
       actor,
@@ -284,7 +312,7 @@ describe('edits inside an instance', () => {
     const { def, mainFrame, page } = placed()
     actions.updateFrame(page.id, { html: framed(page.id).replace(/<span class="icon"[^>]*>★<\/span>/, '') }, actor)
     const html = framed(page.id)
-    expect(html).toContain(`${INSTANCE_ATTR}="${def.id}"`)
+    expect(html).toContain(`${DOOP_ATTR.instance}="${def.id}"`)
     expect(html).not.toContain('★')
     expect(html).toContain('hidden')
     /* and it stays hidden through an update */
@@ -300,7 +328,7 @@ describe('edits inside an instance', () => {
       actor,
     )
     expect(framed(page.id)).toContain('<b>extra</b>')
-    expect(framed(page.id)).toContain(`${INSTANCE_ATTR}="${def.id}"`)
+    expect(framed(page.id)).toContain(`${DOOP_ATTR.instance}="${def.id}"`)
     actions.updateFrame(
       mainFrame.id,
       { html: framed(mainFrame.id).replace('<button class="btn"', '<button class="btn outer-fresh"') },
@@ -329,7 +357,7 @@ describe('slots', () => {
       cardFrame.id,
       {
         html: doc(
-          `<section ${COMPONENT_ATTR}="${card.id}"><h2 data-doop-prop="title">T</h2><div data-doop-slot="actions" data-doop-slot-suggest="Button"></div></section>`,
+          `<section ${DOOP_ATTR.component}="${card.id}"><h2 data-doop-prop="title">T</h2><div data-doop-slot="actions" data-doop-slot-suggest="Button"></div></section>`,
         ),
       },
       actor,
@@ -376,7 +404,7 @@ describe('losing things', () => {
     const box = blankComponent({ name: 'Box', by: 'Tester' })
     store.saveComponent(canvas.id, box)
     const frame = actions.createFrame(canvas.id, { name: 'BoxMain', html: '' }, actor)!
-    actions.updateFrame(frame.id, { html: doc(`<div ${COMPONENT_ATTR}="${box.id}"><p>x</p></div>`) }, actor)
+    actions.updateFrame(frame.id, { html: doc(`<div ${DOOP_ATTR.component}="${box.id}"><p>x</p></div>`) }, actor)
     const before = current(canvas.id, box.id).rev
     actions.updateFrame(
       frame.id,
@@ -407,7 +435,7 @@ describe('hostile markup', () => {
 
     const main = actions.createFrame(canvas.id, { name: 'Deep', html: '' }, actor)!
     const before = current(canvas.id, def.id).rev
-    const inside = doc(`<div ${COMPONENT_ATTR}="${def.id}">${deep(20_000, 'x')}</div>`)
+    const inside = doc(`<div ${DOOP_ATTR.component}="${def.id}">${deep(20_000, 'x')}</div>`)
     expect(actions.updateFrame(main.id, { html: inside }, actor)).toBeDefined()
     expect(current(canvas.id, def.id).rev).toBe(before)
     // about six seconds alone, and past thirty when the whole suite is running
@@ -428,5 +456,5 @@ describe('streaming', () => {
 })
 
 beforeEach(() => {
-  for (const c of store.allCanvases()) store.canvases.delete(c.id)
+  for (const c of [...store.canvases.values()]) store.canvases.delete(c.id)
 })
