@@ -1,4 +1,4 @@
-import { bleed, frameHeight, frameWidth } from './bleed'
+import { designRect, frameHeight, frameWidth } from './bleed'
 import { matrixOf, px } from './cssValues'
 import { isLocked } from './dom'
 import type { Rect, Scale, Size } from './types'
@@ -35,11 +35,6 @@ export function cssPath(el: Element | null): string {
     el = el.parentElement
   }
   return parts.join(' > ')
-}
-
-export function designRect(el: Element): Rect {
-  const r = el.getBoundingClientRect()
-  return { x: r.left - bleed, y: r.top - bleed, width: r.width, height: r.height }
 }
 
 /* The element's own turn, in degrees clockwise: its rotate property plus
@@ -97,7 +92,7 @@ export function sizable(el: Element): boolean {
 /* the element's own scale, each way: its scale property times the
    length of its transform's columns (a turn-and-scale matrix keeps them
    orthogonal, so each column is one axis's scale) */
-export function ownScale(el: Element): Scale {
+function ownScale(el: Element): Scale {
   const cs = getComputedStyle(el)
   const scale = cs.scale === 'none' ? [1, 1] : cs.scale.split(/\s+/).map(parseFloat)
   let sx = scale[0]!

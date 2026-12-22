@@ -23,12 +23,23 @@ export interface ImportSource {
   soon?: boolean
 }
 
-export function SourcePicker({ sources, onPick }: { sources: ImportSource[]; onPick: (id: string) => void }) {
+export function SourcePicker({
+  sources,
+  onPick,
+  title,
+  lede,
+}: {
+  sources: ImportSource[]
+  onPick: (id: string) => void
+  /** the export modal reuses the picker with its own copy */
+  title?: ReactNode
+  lede?: ReactNode
+}) {
   const t = useT()
   return (
     <>
-      <ModalTitle>{t('panels.importTitle')}</ModalTitle>
-      <ModalLede>{t('panels.importLede')}</ModalLede>
+      <ModalTitle>{title ?? t('panels.importTitle')}</ModalTitle>
+      <ModalLede>{lede ?? t('panels.importLede')}</ModalLede>
       <ChoiceList className="mt-5">
         {sources.map((source) => (
           <ChoiceRow
@@ -75,7 +86,7 @@ export function ImportStepFooter({
   const t = useT()
   return (
     <div className="mt-6 flex items-center gap-2.5 border-t border-line-soft pt-[18px]">
-      <span className="mr-auto min-w-0 text-label leading-[1.4] text-ink-faint">{note}</span>
+      <span className="mr-auto min-w-0 text-label text-ink-faint">{note}</span>
       <Button variant="ghost" className="flex-none gap-2" disabled={backDisabled} onClick={onBack}>
         <ArrowLeftIcon className="size-3.5" />
         {t('common.back')}

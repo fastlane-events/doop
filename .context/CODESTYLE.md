@@ -1,6 +1,6 @@
 # CODESTYLE - doop
 
-## Formatting (Prettier, `.prettierrc.json`)
+## Formatting (oxfmt, `.oxfmtrc.jsonc`)
 
 - No semicolons (`semi: false`).
 - Single quotes (`singleQuote: true`).
@@ -8,28 +8,26 @@
 - Trailing commas everywhere (`trailingComma: all`).
 - Run `bun run format` to write, `bun run format:check` to verify (CI-gated).
 
-## Linting (oxlint + a sliver of ESLint)
+## Linting (oxlint)
 
-- `bun run lint` runs `oxlint --type-aware --deny-warnings .` and then `eslint . --max-warnings 0`;
-  a warning from either fails CI the same as an error. oxlint
-  (`.oxlintrc.json`, generated from the old ESLint config with `@oxlint/migrate`) carries the whole
-  rule set: ESLint recommended, typescript recommended, the React Compiler / hooks rules for
-  `src/`, and the type-aware rules through tsgolint. ESLint (`eslint.config.js`) remains for what
-  oxlint cannot cover: the `no-restricted-syntax` selectors that ban `process.env` outside
-  `server/env.ts` and, in `src/pages/**`, `src/components/**` and `src/integrations/**`, raw
-  `<button>` / `<input>` / `<select>` / `<textarea>`, `role="button"` / `role="link"` on a plain
-  element, arbitrary `text-[…]` / `rounded-[…]`, Tailwind's stock `text-xs`…`text-9xl` and
-  `rounded` / `rounded-sm`…`rounded-3xl`, `leading-[…]` / `tracking-[…]`, `font-bold` /
-  `font-extrabold` / `font-black` / `font-[…]`, and hex colours in `bg-[#…]` / `text-[#…]` /
-  `border-[#…]` (compose `src/components/ui`, the named scale and the colour tokens instead;
-  `src/components/ui/**` and the `LEGACY_CHROME` list of unmigrated editor files are exempt), and
-  `no-undef` for the plain JavaScript in `scripts/`, `ios/scripts/` and `public/` that no type
-  check sees; it loads no type information.
+- `bun run lint` runs `oxlint --type-aware --deny-warnings .`; a warning fails CI the same as an error. oxlint is
+  the only linter: there is no ESLint in the repo. `.oxlintrc.json` carries the whole rule set; how it is put
+  together and tested (the JS plugins, the rules ported from ESLint, the probe tests): [LINT.md](LINT.md).
+- Rules scoped to part of the repo: `no-undef` on plain `.js` / `.mjs` / `.cjs` (a folder's globals are listed in
+  its override; a `/* global X */` comment declares nothing), no `process.env` in `server/` outside
+  `server/env.ts`, the component layer on `src/pages/**`, `src/components/**` and `src/integrations/**`
+  ([DESIGN.md](DESIGN.md#components)), isolated functions ([below](#isolated-functions)), and on a `*.fast.test.ts`
+  file, which runs without isolation, no `vi.mock`, `vi.stub*`, fake timers or `@vitest-environment` (drop `.fast`
+  from the name to use them).
+- A disable comment names the rule as oxlint knows it: `eslint-js/no-restricted-syntax`, `doop/isolated-functions`,
+  `no-undef`, `react/exhaustive-deps`. oxlint reads `eslint-disable` and `oxlint-disable` comments alike, and
+  reports one that switches nothing off (`reportUnusedDisableDirectives` in `.oxlintrc.json`), a misspelt or
+  outdated rule name included.
 - `react/set-state-in-effect` and `react/exhaustive-deps` are at `error` for `src/`. Reset state
   from a changed prop during render (the `seen`/`setSeen` pattern), not in an effect; a genuine
-  external-system sync may carry a scoped `eslint-disable-next-line` with a reason (oxlint honours
-  `eslint-disable` comments).
-- `typescript/no-floating-promises` is `error` across `src/`, `server/`, `shared/` and `tests/`.
+  external-system sync may carry a scoped `oxlint-disable-next-line` (or `eslint-disable-next-line`) with a
+  reason.
+- `typescript/no-floating-promises` is `error` everywhere, `.tsx` tests and `scripts/` included.
   Await, `.catch`, or `void` a promise on purpose; `void fn()` is for callees that already handle
   their own errors.
 - `typescript/no-explicit-any` is `error`. The server exchanges broad JSON shapes with itself at
@@ -37,21 +35,92 @@
 - `no-unused-vars` is `error`, with `_`-prefixed args/vars and rest-sibling destructuring exempted.
 - `typescript/no-namespace` allows declarations (`declare global { namespace Express }` is how
   Express request typing is extended in this repo).
-- `public/**/*.js` (the embeddable snippet) is treated as plain, unbundled, ES5-flavoured browser
-  JS on purpose - it ships as-is to run wherever the host page runs. It gets a relaxed rule set
-  (no-unused-expressions off, unused-vars allows caught errors) rather than the TS-project rules.
 - Run `bun run lint` / `bun run lint:fix` (`lint:fix` lets oxlint autofix; review its edits).
+
+## Dead code (knip)
+
+- `bun run knip` (CI's lint job) fails on a file nothing imports, an export nothing outside its own module uses,
+  and a dependency that is unused or missing from `package.json`. Delete what it finds. An entry point it cannot
+  see (a path in a string) goes in `knip.jsonc`'s `entry`; an export kept although unused gets a `@public` JSDoc
+  tag saying why, and anything else kept is listed in `knip.jsonc` with its reason beside it.
+
+## Isolated functions
+
+- A function handed to a browser page (`page.evaluate(fn)`, `evaluateOnNewDocument`, `waitForFunction`, `$eval`) is
+  sent as its source text and runs there alone: it may use its arguments and the browser's globals, nothing else
+  from its file (no imports, no module constants, no helpers beside it, no variables of the function that calls it).
+  What it needs from the server comes in as an argument; a helper is declared inside it.
+- Write it at the call, or, when it lives elsewhere, start its doc comment with `@isolated - ` and a reason.
+  `doop/isolated-functions` (`scripts/lint-isolated-functions.mjs`, over `server/`, `shared/` and `cli/`) checks
+  both, so a stray reference fails lint instead of throwing `… is not defined` in Chromium.
+
+## Layer boundaries
+
+Keep runtime imports acyclic (`import/no-cycle`). Import a helper from the module that defines it.
+For example, pages use `src/lib/navigate.ts` directly so they can load independently of `App.tsx`.
+When only a type is needed, use `import type`.
+
+`boundaries/layers` (an oxlint JS plugin, `scripts/lint-import-boundaries.mjs`, tested by
+`tests/importBoundariesLint.fast.test.ts`) resolves every import and keeps the layers apart:
+
+- `shared/` imports only `shared/` and packages: it runs in the browser, on the server and in the actor.
+- `src/` imports nothing from `server/` or `generated/`, and only `import type` from `actors/`.
+- `actors/` (the canvas actor) imports only itself, `shared/`
+  and packages.
+- For `shared/` and `actors/` that is an allow-list: any other relative or `@/` import into the repository is
+  reported, a folder such as `tests/` or a root file such as `package.json` included.
+- `server/` imports nothing from `src/`, and only `import type` from `actors/`; it calls the actor through
+  `generated/actors`.
+
+The types of what goes to and from the actor stay in `actors/actor.ts`, beside the operations that take and answer
+them, because the runtime's client generator takes them from the actor's own file only.
+
+What both sides need goes in `shared/`. `tests/`, `scripts/` and the other folders are not checked.
+
+## React and the store
+
+Every `useStore` selector runs on every store update, a peer's cursor among them, and its component renders
+whenever the value is new. The camera is kept out of it: `viewport` is in its own store (`useCamera`,
+`src/lib/camera.ts`), so a pan or zoom step wakes only what subscribes to the camera. So:
+
+1. A store read returns a primitive or something the store already holds, never a new array or object (`?? []`,
+   `.filter`, `.map`, a literal). Derive the answer inside the selector (FrameView's `selectedIds.includes(id)`,
+   `penCursor` in `CanvasDrawing.tsx`) or join it to a string key (LayersPanel's picked keys); an empty fallback is
+   a module constant (`NO_THEMES` in `src/lib/frameCompose.ts`).
+2. Nothing above a leaf reads state that changes at pointer, camera or stream speed (`viewport`, `cursors`,
+   `peerViewports`, `commentDrag`, `snapGuides`). Write the DOM from a store's `subscribe` (Stage's camera,
+   `Rulers`), or size a mark with `--zoom` (`screenPx` in `src/lib/layoutZoom.ts`, `Cursors`).
+3. State set on pointermove, wheel or requestAnimationFrame lives in the smallest child that draws it, or in a ref,
+   never in Stage, CanvasPage, FrameView or LayersPanel (`PrototypeAnchorPreview`'s drag).
+4. A component repeated per item (frame, row, pin) reads only its own item by id and is `memo`'d, and its parent
+   passes it stable props (`FrameView`).
+5. A closed menu or popover reads the store only inside its open content (`ElementContextMenu`,
+   `FrameContextMenu`).
+6. A module-level cache of frame HTML or parsed trees is bounded and drops what the canvas no longer shows
+   (`shownDocuments` in `src/lib/frameBridge.ts`).
+
+A fix guards against coming back with a render-count test: `tests/renderCounts.ts` counts a component's renders
+during a gesture, and the test asserts it stays still.
+
+## Markup attributes
+
+Every `data-doop-*` attribute name comes from `DOOP_ATTR` in `shared/doopAttrs.ts`, with a line on what each
+means: write `DOOP_ATTR.locked`, `` `[${DOOP_ATTR.drawing}]` ``, a `new RegExp` built from it, never the name in a
+string. A new attribute gets its entry there first. Spelled out on purpose: tests, prose for agents and people,
+`public/doop-sync.js` and functions handed to `page.evaluate`, which cannot import.
 
 ## Pre-commit (Husky + lint-staged)
 
 - `.husky/pre-commit` runs `bunx lint-staged`.
-- `*.{ts,tsx,js}` -> `oxlint --type-aware`, `eslint`, then `prettier --write`.
-- `*.{json,css,md,html}` -> `prettier --write`.
+- `*.{ts,tsx,js}` -> `oxlint --type-aware`, then `oxfmt`.
+- `*.{mjs,mts,json,jsonc,css,md,html,yml,yaml}` -> `oxfmt`.
 
 ## Commits
 
 - Conventional commits, enforced by commitlint (`commitlint.config.js`,
-  `@commitlint/config-conventional`).
+  `@commitlint/config-conventional`): `type(scope): subject`, the type one of build, chore, ci, docs, feat, fix, perf,
+  refactor, revert, style, test. The subject starts lowercase and has no closing full stop, the header stays within
+  100 characters, and so does every line of the body and footer.
 - PRs land on `main` as a squash merge, so CI lints the **PR title**, not individual commit
   messages - see `.github/workflows/ci.yml`'s `commit-message` job.
 
@@ -60,9 +129,10 @@
 - `strict: true`, `noEmit: true` (type-check only; Vite and Node's type stripping handle the rest).
   `erasableSyntaxOnly` and `verbatimModuleSyntax` are on: Node strips server types at runtime, so no
   parameter properties or enums, and type-only imports use `import type`.
-  `bun run typecheck` runs `tsgo`, the native TypeScript 7 compiler from `@typescript/native-preview`,
-  which rejects `baseUrl` - keep path mapping in `paths` only. The `typescript` package stays at 5.x
-  for editors and the ESLint parser.
+  `bun run typecheck` runs `bun check`. The native TypeScript 7 compiler is installed as
+  `@typescript/native`. It rejects `baseUrl`, so keep path mapping in `paths` only.
+  Storybook uses the TypeScript 6 JavaScript API through the `typescript` alias.
+  Keep scripts and tests independent of that compatibility alias.
 - `noUncheckedIndexedAccess`: indexing an array, record, or regex match group yields
   `T | undefined`. Destructure with a default, guard with `if (!x) return`, or `?? ''` for capture
   groups; reserve `!` for indexes that are provably in range (a modulo, a checked length).

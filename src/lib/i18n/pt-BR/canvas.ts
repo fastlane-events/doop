@@ -61,8 +61,8 @@ export const canvas: Catalog['canvas'] = {
     other: '{count} cards na fila — o Doop está cuidando disso',
   },
   cardsQueuedPlan: {
-    one: '{count} card na fila — o Claude do seu desktop está nisso',
-    other: '{count} cards na fila — o Claude do seu desktop está nisso',
+    one: '{count} card na fila — o seu app desktop está nisso',
+    other: '{count} cards na fila — o seu app desktop está nisso',
   },
   cardsQueuedPlanOffline: {
     one: '{count} card na fila — começa quando o seu app desktop voltar a ficar online',
@@ -283,4 +283,10 @@ export const canvas: Catalog['canvas'] = {
   errStartInstall: 'não foi possível iniciar a instalação do GitHub',
   errConnectRepo: 'não foi possível conectar o repositório',
   errAnalysis: 'a análise do repositório falhou',
+  showPrintGuides: 'Mostrar guias de impressão',
+  hidePrintGuides: 'Ocultar guias de impressão',
+  revokeKeyFailed: 'Não foi possível revogar a chave, então ela ainda funciona. Tente novamente.',
+  copyFailedShort: 'Falhou',
+  createKeyFailed: 'Não foi possível criar a chave. Tente novamente.',
+  disconnectRepoFailed: 'Não foi possível desconectar o repositório. Tente novamente.',
 }

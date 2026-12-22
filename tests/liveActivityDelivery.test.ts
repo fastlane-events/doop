@@ -19,9 +19,41 @@ vi.mock('../server/db/index.ts', () => ({
     return rig.db
   },
 }))
-vi.mock('../server/store.ts', () => ({ store: { getCanvas: rig.getCanvas, allCanvases: rig.allCanvases } }))
-vi.mock('../server/actions.ts', () => ({ getTasks: rig.getTasks }))
-vi.mock('../server/access.ts', () => ({ hasDurableCanvasAccess: rig.allowed }))
+/* `allCanvases` stands for the canvases with an unfinished task, the ones starts look at. None is in
+   memory, and the timer reads their names from their rows instead of opening them */
+vi.mock('../server/store.ts', () => ({
+  store: {
+    canvasIfLoaded: () => undefined,
+    open: async () => {
+      throw new Error('the Live Activities timer opened a canvas')
+    },
+  },
+}))
+vi.mock('../server/accessReads.ts', () => ({
+  readCanvasNames: async (ids: string[]) =>
+    new Map(
+      ids.flatMap((id) => {
+        const canvas = rig.allCanvases().find((c) => c.id === id) ?? rig.getCanvas(id)
+        return canvas ? [[id, canvas.name]] : []
+      }),
+    ),
+}))
+vi.mock('../server/actions.ts', () => ({
+  tasksOf: async (canvasId: string) => rig.getTasks(canvasId),
+  canvasesWithOpenTasks: async () => new Set(rig.allCanvases().map((c) => c.id)),
+}))
+vi.mock('../server/access.ts', () => ({
+  hasDurableCanvasAccess: rig.allowed,
+  canvasesHeld: async (userId: string, ids: string[]) =>
+    new Set(
+      ids.filter((id) =>
+        rig.allowed(
+          userId,
+          rig.allCanvases().find((c) => c.id === id),
+        ),
+      ),
+    ),
+}))
 vi.mock('../server/apns.ts', () => ({ apnsConfigured: () => true, sendLiveActivityPush: vi.fn() }))
 import { deliverLiveActivities, liveActivitiesRouter, resetLiveActivityStarts } from '../server/liveActivities.ts'
 

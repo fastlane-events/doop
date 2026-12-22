@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import * as actions from '../server/actions.ts'
 import { canvasNotes, organisationRules, workspaceRules } from '../server/guide.ts'
+import { guidelineRulesPrompt } from '../server/resident/prompts.ts'
+import { listedGuidelines } from '../server/sharedToolHandlers.ts'
 import { store } from '../server/store.ts'
 import { mergeGuidelines } from '../shared/types.ts'
 import type { Actor, Canvas, GuidelineDoc } from '../shared/types.ts'
@@ -16,9 +18,9 @@ vi.mock('../server/db/persist.ts', () => ({
   deleteScopedGuideline: () => {},
   saveActivity: () => {},
   saveProposal: () => {},
+  /* every canvas under test is loaded: the database adds no shadowed docs */
+  canvasesWithGuideline: async () => [],
 }))
-/* the resident module pulls in model clients; only its prompt builder is under test */
-const { guidelineBlocks } = await import('../server/resident.ts')
 
 const actor: Actor = { name: 'Ada', kind: 'user', color: '#000' }
 const INSTANCE = actions.INSTANCE_SCOPE_ID
@@ -149,15 +151,17 @@ describe('organisation rules around the canvas', () => {
     actions.setScopedGuideline('workspace', 'ws1', 'tone', '# Tone\n\nWarm.', actor, undefined, 'instructions')
     actions.setScopedGuideline('workspace', 'ws1', 'brand', '# Brand\n\nInk blue.', actor)
     actions.setGuideline('team', 'handoff', '# Handoff\n\nPing Sam.', actor, undefined, undefined, 'instructions')
-    const [block] = guidelineBlocks('team')
-    expect(block?.text).toContain('Ink blue.')
-    expect(block?.text).toContain("## Your organisation's rules")
-    expect(block?.text).toContain('(tone, workspace "ws1" scope)')
-    /* the canvas's own instructions come last, as notes */
-    expect(block!.text.indexOf('## Notes left on this canvas by its editors')).toBeGreaterThan(
-      block!.text.indexOf('Warm.'),
+    const prompt = guidelineRulesPrompt('team')!
+    /* a style doc is read when needed: the run's list_guidelines names it */
+    expect(prompt).not.toContain('Ink blue.')
+    expect(listedGuidelines('team', true).guidelines).toContainEqual(
+      expect.objectContaining({ name: 'brand', scope: 'workspace' }),
     )
-    expect(guidelineBlocks('other')[0]?.text ?? '').not.toContain('Warm.')
+    expect(prompt).toContain("## Your organisation's rules")
+    expect(prompt).toContain('(tone, workspace "ws1" scope)')
+    /* the canvas's own instructions come last, as notes */
+    expect(prompt.indexOf('## Notes left on this canvas by its editors')).toBeGreaterThan(prompt.indexOf('Warm.'))
+    expect(guidelineRulesPrompt('other')).toBeUndefined()
   })
 
   it('refuses to accept a proposal into a rule’s name, leaving it pending', () => {
@@ -190,11 +194,12 @@ describe('organisation rules around the canvas', () => {
     expect(actions.guidelineErrorFor(caught('alt-text'), false)).toContain('organisation rule')
   })
 
-  it('lists the canvases whose doc a rule hides', () => {
+  it('lists the canvases whose doc a rule hides', async () => {
     store.setGuideline('team', 'legacy', '# Old', 'Ada')
     store.setGuideline('other', 'legacy', '# Old', 'Ada')
-    expect(actions.shadowedCanvasDocs('workspace', 'ws1', 'legacy')).toEqual([{ id: 'team', name: 'team' }])
-    expect(actions.shadowedCanvasDocs('instance', INSTANCE, 'legacy').map((c) => c.id)).toEqual(['team', 'other'])
+    expect(await actions.shadowedCanvasDocs('workspace', 'ws1', 'legacy')).toEqual([{ id: 'team', name: 'team' }])
+    const everywhere = await actions.shadowedCanvasDocs('instance', INSTANCE, 'legacy')
+    expect(everywhere.map((c) => c.id)).toEqual(['team', 'other'])
   })
 })
 

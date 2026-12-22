@@ -28,14 +28,22 @@ const join = z.object({
   /* neither is read: the server names a visitor from their session */
   name: z.string(),
   kind: z.enum(['user', 'agent']),
+  frameViews: z
+    .object({
+      mode: z.enum(['composed', 'source']),
+      version: z.int().min(1).max(999999999),
+      ifEnabled: z.boolean().optional(),
+    })
+    .optional(),
   pagesOnDemand: z.boolean().optional(),
   composesFrames: z.boolean().optional(),
+  actorReads: z.boolean().optional(),
   pageId: z.string().optional(),
   frameId: z.string().optional(),
 })
 
 /** a camera followers can apply: finite, with a positive zoom and stage (shared/viewport.ts) */
-export const peerViewportSchema = z.custom<PeerViewport>(isPeerViewport, 'not a usable viewport')
+const peerViewportSchema = z.custom<PeerViewport>(isPeerViewport, 'not a usable viewport')
 
 export const clientMessageSchema = z.discriminatedUnion('type', [
   join,

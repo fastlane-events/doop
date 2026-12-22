@@ -1,11 +1,16 @@
 import type { Frame } from '../../shared/types'
 import { canvasPages } from '../../shared/pages'
-import { interactionAttributes, parseInteractions, PROTO_ATTRS, type Interaction } from '../../shared/prototype'
+import {
+  interactionAttributes,
+  parseInteractions,
+  readInteractionAttrs,
+  type Interaction,
+} from '../../shared/prototype'
 import { api, errorMessage } from './api'
 import { saveFrameHtml, isLayerLocked } from './layerEdits'
 import { useStore } from './store'
 import { posthog } from './posthog'
-import { trackSave } from './history'
+import { beginMutation } from './editorMutation'
 
 /* ---- reading and writing an element's interactions in frame HTML ---- */
 
@@ -17,14 +22,8 @@ function findElement(doc: Document, selector: string): Element | null {
   }
 }
 
-export function readInteractions(el: Element): Interaction[] {
-  return parseInteractions({
-    on: el.getAttribute(PROTO_ATTRS.on),
-    action: el.getAttribute(PROTO_ATTRS.action),
-    transition: el.getAttribute(PROTO_ATTRS.transition),
-    duration: el.getAttribute(PROTO_ATTRS.duration),
-    interactions: el.getAttribute(PROTO_ATTRS.interactions),
-  })
+function readInteractions(el: Element): Interaction[] {
+  return parseInteractions(readInteractionAttrs((name) => el.getAttribute(name)))
 }
 
 /** The element's interactions; null when the selector no longer resolves. */
@@ -64,22 +63,35 @@ export function setFlowStart(canvasId: string, pageId: string, frameId: string |
   const s = useStore.getState()
   if (s.canvas?.id !== canvasId) return
   const before = canvasPages(s.canvas)
-  const optimistic = before.map((page) => {
-    if (page.id !== pageId) return page
-    const { startFrameId: _previous, ...rest } = page
-    return frameId ? { ...rest, startFrameId: frameId } : rest
-  })
-  s.setPages(optimistic, canvasId)
-  trackSave(
-    api
-      .setFlowStart(canvasId, pageId, frameId)
-      .then((pages) => useStore.getState().setPages(pages, canvasId))
-      .catch((err: unknown) => {
-        const state = useStore.getState()
-        state.setPages(before, canvasId)
-        state.pushNotice(errorMessage(err, 'Couldn’t set the flow start'))
+  const previous = before.find((page) => page.id === pageId)
+  if (!previous) return
+  const optimistic = frameId ?? undefined
+  function apply(pages: typeof before, startFrameId?: string) {
+    s.setPages(
+      pages.map((page) => {
+        if (page.id !== pageId) return page
+        const { startFrameId: _previous, ...rest } = page
+        return startFrameId ? { ...rest, startFrameId } : rest
       }),
-  )
+      canvasId,
+    )
+  }
+  // Background changes and renames can replace the list while the flow is pending.
+  function reconcile(startFrameId?: string) {
+    const pages = useStore.getState().canvas?.pages
+    const live = pages?.find((page) => page.id === pageId)
+    if (pages && live && live.startFrameId === optimistic && startFrameId !== optimistic) apply(pages, startFrameId)
+  }
+  const mutation = beginMutation(canvasId)
+  apply(before, optimistic)
+  mutation.submit(api.setFlowStart(canvasId, pageId, frameId), {
+    saved(pages) {
+      const saved = pages.find((page) => page.id === pageId)
+      if (saved) reconcile(saved.startFrameId)
+    },
+    rollback: () => reconcile(previous.startFrameId),
+    failure: (err) => errorMessage(err, 'Couldn’t set the flow start'),
+  })
 }
 
 /** The full-page player for a canvas, optionally opening on one frame. */

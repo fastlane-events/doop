@@ -1,5 +1,5 @@
 import express from 'express'
-import { inArray, count } from 'drizzle-orm'
+import { eq, inArray, count } from 'drizzle-orm'
 import { store } from './store.ts'
 import { isAdmin } from './access.ts'
 import { INSTANCE_SCOPE_ID } from './actions.ts'
@@ -12,12 +12,14 @@ import * as workspaces from './workspaces.ts'
 import { loadOidcConfig, loginProvidersConfig } from './auth.ts'
 import { getInstanceSettings, ssoAdminSignedIn, updateInstanceSettings } from './instanceSettings.ts'
 import { isInstanceSettingsPatch } from '../shared/instanceSettings.ts'
+import { countCanvasesAndFrames, countCanvasesByOwner, readAllCanvases } from './canvasRows.ts'
 
 /**
  * Instance-admin surface, mounted at /api/admin (so already behind the
- * session gate in index.ts). Read-only by design — save the install's own
- * guidelines, which every canvas inherits — it lists what exists, and
- * the way in to a specific canvas is impersonation — better-auth's own
+ * session gate in index.ts). It lists what exists; its few writes are the
+ * instance's own settings and guidelines, and support fixes that run the
+ * app's own write paths (adding an account to a workspace). The way in to a
+ * specific canvas is impersonation — better-auth's own
  * /api/auth/admin/impersonate-user — not a privileged read here. That keeps
  * canAccessCanvas the single answer to "may this user see this canvas",
  * which matters because MCP shares it.
@@ -30,9 +32,25 @@ adminRouter.use((req, res, next) => {
   next()
 })
 
-/** Every canvas on the instance, newest activity first, with its owner. */
+/** The canvases changed last on the instance, newest first, with their owners, from their rows:
+ *  the name, last change, frame count and preview of a canvas the server holds from its copy,
+ *  which the row follows a moment later. */
 adminRouter.get('/canvases', async (req, res) => {
-  const { total, canvases } = store.listAllCanvases()
+  const { total, canvases: rows } = await readAllCanvases(200)
+  const canvases = rows
+    .map((row) => {
+      const held = store.canvasIfLoaded(row.id)
+      return held
+        ? {
+            ...row,
+            name: held.name,
+            updatedAt: held.updatedAt,
+            frameCount: held.frames.length,
+            previewFrameId: store.previewFrameOf(held),
+          }
+        : row
+    })
+    .sort((a, b) => b.updatedAt - a.updatedAt)
   const ownerIds = [...new Set(canvases.map((c) => c.ownerId).filter((id): id is string => !!id))]
   const owners = ownerIds.length
     ? await db
@@ -49,17 +67,12 @@ adminRouter.get('/canvases', async (req, res) => {
 
 /** The three numbers worth knowing at a glance. */
 adminRouter.get('/stats', async (req, res) => {
-  const [[users], [reports]] = await Promise.all([
+  const [[users], [reports], { canvases, frames }] = await Promise.all([
     db.select({ n: count() }).from(authSchema.user),
     db.select({ n: count() }).from(agentFeedback),
+    countCanvasesAndFrames(),
   ])
-  const canvases = [...store.canvases.values()]
-  res.json({
-    users: users?.n ?? 0,
-    canvases: canvases.length,
-    frames: canvases.reduce((n, c) => n + c.frames.length, 0),
-    agentFeedback: reports?.n ?? 0,
-  })
+  res.json({ users: users?.n ?? 0, canvases, frames, agentFeedback: reports?.n ?? 0 })
 })
 
 /** Accounts, for the "view as" picker and (later) ban/role management. */
@@ -74,10 +87,7 @@ adminRouter.get('/users', async (req, res) => {
       createdAt: authSchema.user.createdAt,
     })
     .from(authSchema.user)
-  const owned = new Map<string, number>()
-  for (const c of store.canvases.values()) {
-    if (c.ownerId) owned.set(c.ownerId, (owned.get(c.ownerId) ?? 0) + 1)
-  }
+  const owned = await countCanvasesByOwner()
   res.json(
     rows
       .map((u) => ({ ...u, createdAt: u.createdAt.getTime(), canvasCount: owned.get(u.id) ?? 0 }))
@@ -94,6 +104,7 @@ adminRouter.get('/guidelines/:name/history', (req, res) =>
 )
 
 adminRouter.put('/guidelines/:name', (req, res) => scoped.putScoped(req, res, 'instance', INSTANCE_SCOPE_ID))
+
 /** What agents sent through report_issue and share_feedback, a page at a time,
  *  newest first, with the account they ran for. Filters: kind, q (search),
  *  and before=<at>:<id> (the last report already shown) for older pages. */
@@ -137,4 +148,34 @@ adminRouter.patch('/instance-settings', async (req, res) => {
   const result = await updateInstanceSettings(req.body, req.user!.id, loadOidcConfig() !== null)
   if ('refusal' in result) return res.status(409).json({ refusal: result.refusal })
   res.json(await instanceSettingsView())
+})
+
+/** Every workspace on the instance, for the "add to workspace" picker. */
+adminRouter.get('/workspaces', (_req, res) => {
+  res.json(workspaces.listAll())
+})
+
+/** Put an account in a workspace, for support: an instance admin is not a
+ *  member of the workspace, so its own members route would refuse them. It
+ *  runs the same addMember as that route, so the access, the member's canvas
+ *  list and the Stripe seat count all follow at once, and keeps its plan gate
+ *  (402 for a workspace that cannot grow). A banned account is refused (409):
+ *  a seat would be billed for someone who cannot sign in. Body: { userId, role? }. */
+adminRouter.post('/workspaces/:id/members', async (req, res) => {
+  const ws = workspaces.getWorkspace(req.params.id)
+  if (!ws) return res.status(404).json({ error: 'workspace not found' })
+  if (!workspaces.isActive(ws)) return workspaces.planRequired(res, ws)
+  const userId = typeof req.body?.userId === 'string' ? req.body.userId : ''
+  const role = req.body?.role === 'admin' ? 'admin' : 'member'
+  const [user] = userId
+    ? await db
+        .select({ id: authSchema.user.id, banned: authSchema.user.banned })
+        .from(authSchema.user)
+        .where(eq(authSchema.user.id, userId))
+    : []
+  if (!user) return res.status(404).json({ error: 'account not found' })
+  if (user.banned) return res.status(409).json({ error: 'account is banned' })
+  if (!(await workspaces.addMember(ws.id, user.id, role, req.user!.id)))
+    return res.status(409).json({ error: 'already a member' })
+  res.json({ ok: true })
 })

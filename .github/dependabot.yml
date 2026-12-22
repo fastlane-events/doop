@@ -1,0 +1,97 @@
+# Dependabot version updates (#691). Weekly, with minor and patch bumps grouped into one PR per
+# ecosystem so the queue stays reviewable; majors come one PR each. Titles are conventional
+# commits (`chore(deps): …`), which CI's commitlint job checks on the PR title.
+#
+# Left out on purpose: Docker base images (`oven/bun`, `node`) are pinned to the same versions as
+# `packageManager`, `.node-version` and CI, and move together by hand; `cli/` and
+# `vscode-extension/` have no dependencies.
+version: 2
+
+updates:
+  - package-ecosystem: bun
+    directories:
+      - /
+      - /desktop
+    schedule:
+      interval: weekly
+      day: sunday
+    open-pull-requests-limit: 10
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      # The framework and addons peer-depend on the same Storybook major.
+      storybook-major:
+        patterns: ['storybook', '@storybook/*']
+        update-types: [major]
+      minor-and-patch:
+        update-types: [minor, patch]
+    ignore:
+      # Moved by hand, together. A PGlite release that ships a new PostgreSQL major refuses every
+      # ./data/pg made before it, so it needs an upgrade step (server/db/pgliteUpgrade.ts);
+      # pglite-tools pins the exact pglite it works with; and `@electric-sql/pglite-pg18` is
+      # PGlite 0.5 under another name, kept at 0.5 to read the directories 0.5 wrote.
+      - dependency-name: '@electric-sql/pglite'
+      - dependency-name: '@electric-sql/pglite-tools'
+      - dependency-name: '@electric-sql/pglite-pg18'
+      # Pinned to the editor version vscode-extension/package.json's engines.vscode names.
+      - dependency-name: '@types/vscode'
+
+  - package-ecosystem: cargo
+    directories:
+      - /desktop/src-tauri
+      - /desktop/src-tauri-chromium
+      - /ios/BlitzKit/rust
+    schedule:
+      interval: weekly
+      day: sunday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]
+
+  # The iOS app's DoopCore package (ios/Package.swift). Dependabot reads SwiftPM manifests only,
+  # not Xcode projects, so posthog-ios (pinned in Doop.xcodeproj) is bumped by hand.
+  - package-ecosystem: swift
+    directory: /ios
+    schedule:
+      interval: weekly
+      day: sunday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: gradle
+    directory: /android
+    schedule:
+      interval: weekly
+      day: sunday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directories:
+      - /
+      - /.github/actions/setup
+      - /.github/actions/setup-desktop
+    schedule:
+      interval: weekly
+      day: sunday
+    commit-message:
+      prefix: ci
+      include: scope
+    groups:
+      actions:
+        patterns: ['*']

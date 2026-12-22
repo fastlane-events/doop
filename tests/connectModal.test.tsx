@@ -19,7 +19,7 @@ vi.mock('../src/lib/claudeConnection', async (importOriginal) => ({
   canAddToClaudeDesktop: () => mocks.native,
   addToClaudeDesktop: mocks.addToDesktop,
 }))
-vi.mock('../src/App', () => ({ navigate: mocks.navigate }))
+vi.mock('../src/lib/navigate', () => ({ navigate: mocks.navigate }))
 vi.mock('../src/lib/posthog', () => ({ posthog: { capture: mocks.capture } }))
 /* no server here: the source offer has its own test (sourceLink.test.tsx) */
 vi.mock('../src/lib/sourceUrl', () => ({ useSourceUrl: () => null }))
@@ -72,7 +72,7 @@ it('opens on the agent picker and walks to an agent’s own steps and back', asy
   await mount('c1')
   expect(text()).toContain('Choose your agent')
   expect(text()).not.toContain('Connect your plan')
-  expect(buttons().filter((b) => b.dataset.slot === 'choice-row')).toHaveLength(7)
+  expect(buttons().filter((b) => b.dataset.slot === 'choice-row')).toHaveLength(8)
 
   await pickAgent('Codex')
   expect(mocks.capture).toHaveBeenCalledWith('connect_ai_agent_chosen', { agent: 'codex' })
@@ -80,6 +80,16 @@ it('opens on the agent picker and walks to an agent’s own steps and back', asy
   expect(text()).toContain(`codex mcp add doop --url ${location.origin}/mcp`)
   expect(text()).toContain('Work on Doop canvas c1.')
   expect(text()).toContain('listening for Codex')
+
+  await click('Back')
+  expect(text()).toContain('Choose your agent')
+
+  await pickAgent('Mistral Vibe')
+  expect(mocks.capture).toHaveBeenCalledWith('connect_ai_agent_chosen', { agent: 'vibe' })
+  expect(text()).toContain('Connect Mistral Vibe')
+  expect(text()).toContain(`vibe mcp add doop --url ${location.origin}/mcp`)
+  expect(text()).toContain('/mcp login doop')
+  expect(text()).toContain('listening for Mistral Vibe')
 
   await click('Back')
   expect(text()).toContain('Choose your agent')

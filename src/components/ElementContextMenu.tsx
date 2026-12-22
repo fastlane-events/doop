@@ -3,12 +3,13 @@ import type { Frame } from '../../shared/types'
 import { copyElementLink } from '../lib/elementLink'
 import { copyElementPng, type ElementTarget } from '../lib/frameExport'
 import { useExportSettings } from '../lib/exportSettings'
-import { copyPicked, hasElementClip, pasteLayer } from '../lib/elementClipboard'
+import { writePickedClipboard, hasElementClip, pasteFrameClip, pasteLayer } from '../lib/elementClipboard'
 import { writeCanvasClipboard } from '../lib/canvasClipboard'
-import { copyFrames, hasFrameClip, pasteFrameCentered } from '../lib/frameClipboard'
+import { copyFrames, hasFrameClip } from '../lib/frameClipboard'
 import {
   cutFrames,
   deleteLayers,
+  linkedLayers,
   setFramesHidden,
   setFramesLocked,
   setLayerHidden,
@@ -19,7 +20,15 @@ import { elementExportTarget, elementHtml, isElementHidden, isElementLocked } fr
 import { MOD_KEY } from '../lib/keys'
 import { canEditOpenCanvas, pickedSelectors, useStore } from '../lib/store'
 import { useT } from '../lib/i18n'
-import { changeInstance, componentContextOf, goToMain, restoreDeletedComponent } from '../lib/components'
+import { saveInstanceChange } from '../lib/propertyEdits'
+import {
+  changeInstance,
+  componentContextOf,
+  goToMain,
+  instanceResetTarget,
+  isOuterInstance,
+  restoreDeletedComponent,
+} from '../lib/components'
 import { isDeleted } from '../../shared/components'
 import {
   ContextMenuContent,
@@ -31,8 +40,9 @@ import {
 } from './ui/context-menu'
 import { ActionHint, ActionMenuItem, MoveToPageMenu } from './ActionMenuItem'
 import { MenuHint } from './ui/menu'
-import { FrameExportModal } from './FrameExportModal'
 import { trackPngCopy } from '../lib/exportEvents'
+import { FrameExportModal } from './FrameExportModal'
+import { clientIntegrations } from '../integrations'
 
 /** What the live document said about a right-clicked element; a Layers row
  *  has none, its selector comes from the saved HTML itself. */
@@ -58,6 +68,7 @@ export function ElementContextMenu({ frame, selector, hit }: ElementMenuProps) {
         }}
       >
         <ElementMenuItems frame={frame} selector={selector} hit={hit} onExport={setExporting} />
+        {clientIntegrations.map(({ id, FrameMenuItem }) => FrameMenuItem && <FrameMenuItem key={id} frame={frame} />)}
       </ContextMenuContent>
       {exporting && <FrameExportModal frame={frame} element={exporting} onClose={() => setExporting(null)} />}
     </>
@@ -69,14 +80,10 @@ export function ElementContextMenu({ frame, selector, hit }: ElementMenuProps) {
  *  frame's HTML, so if the frame changed meanwhile the element stays, rather
  *  than deleting whatever now sits at that position. */
 function cutLayers(frame: Frame, selectors: string[]) {
-  writeCanvasClipboard(
-    () => copyPicked(frame, selectors),
-    undefined,
-    () => {
-      const live = useStore.getState().canvas?.frames.find((f) => f.id === frame.id)
-      if (live?.html === frame.html) deleteLayers(live, selectors)
-    },
-  )
+  writePickedClipboard(frame, selectors, undefined, () => {
+    const live = useStore.getState().canvas?.frames.find((f) => f.id === frame.id)
+    if (live?.html === frame.html) deleteLayers(live, selectors)
+  })
 }
 
 /** Radix mounts these children only while the menu is open. Closed layer
@@ -86,21 +93,45 @@ function cutLayers(frame: Frame, selectors: string[]) {
  *  structure, stacking, transform, visibility. Commands that act on the
  *  selection are registry rows (`ActionMenuItem`); the right-click picked the
  *  layer first, or kept the multi-pick it landed in. */
-function ElementMenuItems({ frame, selector, hit, onExport }: ElementItemsProps) {
+function ElementMenuItems({ frame: shown, selector, hit, onExport }: ElementItemsProps) {
+  /* the live frame: a Layers row hands over the copy it last drew, which a
+     move leaves behind (Copy as PNG and the shape's delete read its box) */
+  const frame = useStore((s) => s.canvas?.frames.find((f) => f.id === shown.id)) ?? shown
   const hidden = selector ? isElementHidden(frame.html, selector) : null
   const exists = hidden !== null
   const locked = !!frame.locked || (selector ? isElementLocked(frame.html, selector) : false)
   const t = useT()
   const state = useStore.getState()
   const component = selector ? componentContextOf(frame.html, selector, state.canvas?.components ?? []) : null
+  function changeWholeInstance(action: 'reset' | 'detach') {
+    if (component?.kind !== 'instance') return
+    const { instanceId, def } = component
+    const writer = state.canvas?.propertyWriter
+    const defs = state.canvas?.components ?? []
+    if (writer && !isDeleted(def)) {
+      const identity = { instanceId, componentId: def.id, revision: def.rev }
+      if (action === 'reset' && !def.slots.length) {
+        const target = instanceResetTarget(frame.html, defs, instanceId)
+        if (target) return saveInstanceChange(frame, writer, { ...identity, ...target })
+      } else if (isOuterInstance(frame.html, def, instanceId)) {
+        return saveInstanceChange(frame, writer, {
+          ...identity,
+          type: action === 'reset' ? 'reset-component-slot-owner' : 'detach-component-instance',
+        })
+      }
+      // A live placement with an ambiguous path cannot safely fall back
+      // to an unconditional instance write.
+      return state.pushNotice(t('components.changeFailed'))
+    }
+    return changeInstance(frame, action === 'reset' ? { instanceId, reset: true } : { instanceId, detach: true })
+  }
   const { scale } = useExportSettings()
-  /* a copied standalone shape is a frame on the clipboard: its paste lands
-     a second element on the canvas, as ⌘V does, not a layer in this frame */
   const frameClip = hasFrameClip()
   const readOnly = useStore((s) => !canEditOpenCanvas(s))
   /* the multi-pick the right-click landed in, else the clicked layer alone */
   const picked = state.selectedElement?.frameId === frame.id ? pickedSelectors(state) : []
   const selectors = selector && picked.includes(selector) ? picked : selector ? [selector] : []
+  const internal = linkedLayers(frame, selectors) === 'internal'
   /* the Hide / Lock labels say what the toggle does to the whole pick; one
      layer reuses what was read above, so a menu parses its frame no more */
   const others = selectors.filter((s) => s !== selector)
@@ -120,13 +151,13 @@ function ElementMenuItems({ frame, selector, hit, onExport }: ElementItemsProps)
         disabled={!exists}
         onSelect={() => {
           if (asFrames) writeCanvasClipboard(() => copyFrames(shapeFrames))
-          else if (selectors.length) writeCanvasClipboard(() => copyPicked(frame, selectors))
+          else if (selectors.length) writePickedClipboard(frame, selectors)
         }}
       >
         {t('common.copy')}
         <MenuHint>{MOD_KEY}C</MenuHint>
       </ContextMenuItem>
-      {!readOnly && (
+      {!readOnly && !internal && (
         <ContextMenuItem
           disabled={!exists || locked}
           onSelect={() => {
@@ -168,16 +199,16 @@ function ElementMenuItems({ frame, selector, hit, onExport }: ElementItemsProps)
             </ContextMenuItem>
             <ContextMenuSeparator />
             <ActionMenuItem id="copy-properties" />
-            <ActionMenuItem id="paste-properties" disabled={locked} />
+            {!internal && <ActionMenuItem id="paste-properties" disabled={locked} />}
           </ContextMenuSubContent>
         </ContextMenuSub>
       )}
-      {!readOnly && (
+      {!readOnly && !internal && (
         <>
           <ContextMenuItem
             disabled={frameClip ? false : locked || !hasElementClip() || (!!selector && !exists)}
             onSelect={() => {
-              if (frameClip) pasteFrameCentered(frame.canvasId)
+              if (frameClip) pasteFrameClip(frame.canvasId, frame)
               else pasteLayer(frame, selector)
             }}
           >
@@ -195,11 +226,18 @@ function ElementMenuItems({ frame, selector, hit, onExport }: ElementItemsProps)
       {selector && exists && !readOnly && (
         <>
           <ContextMenuSeparator />
-          <ActionMenuItem id="group" disabled={locked} />
-          <ActionMenuItem id="ungroup" disabled={locked} />
-          {!standalone && <ActionMenuItem id="auto-layout" disabled={locked} />}
-          {!component && !standalone && (
-            <ActionMenuItem id="create-component" label={t('components.create')} disabled={locked} />
+          {!internal && (
+            <>
+              <ActionMenuItem id="group" disabled={locked} />
+              <ActionMenuItem id="ungroup" disabled={locked} />
+              {!standalone && <ActionMenuItem id="auto-layout" disabled={locked} />}
+              {!component && !standalone && (
+                <ActionMenuItem id="create-component" label={t('components.create')} disabled={locked} />
+              )}
+            </>
+          )}
+          {internal && allPickedLocked && (
+            <ActionMenuItem id="toggle-locked" label={t('stage.unlock')} disabled={!!frame.locked} />
           )}
           {component && !isDeleted(component.def) && (
             <ContextMenuItem onSelect={() => goToMain(component.def)}>
@@ -213,56 +251,47 @@ function ElementMenuItems({ frame, selector, hit, onExport }: ElementItemsProps)
           )}
           {component?.kind === 'instance' && (
             <>
-              {component.part && component.overriddenParts.includes(component.part) && (
-                <ContextMenuItem
-                  disabled={locked}
-                  onSelect={() =>
-                    void changeInstance(frame, { instanceId: component.instanceId, reset: [component.part!] })
-                  }
-                >
-                  {t('components.resetElement')}
-                </ContextMenuItem>
-              )}
               <ContextMenuItem
                 disabled={locked || isDeleted(component.def)}
-                onSelect={() => void changeInstance(frame, { instanceId: component.instanceId, reset: true })}
+                onSelect={() => void changeWholeInstance('reset')}
               >
                 {t('components.resetOverrides')}
               </ContextMenuItem>
-              <ContextMenuItem
-                disabled={locked}
-                onSelect={() => void changeInstance(frame, { instanceId: component.instanceId, detach: true })}
-              >
+              <ContextMenuItem disabled={locked} onSelect={() => void changeWholeInstance('detach')}>
                 {t('components.detachInstance')}
               </ContextMenuItem>
             </>
           )}
           <ContextMenuSeparator />
-          {standalone && <MoveToPageMenu frames={shapeFrames} />}
-          <ActionMenuItem id="bring-to-front" disabled={locked} />
-          <ActionMenuItem id="bring-forward" disabled={locked} />
-          <ActionMenuItem id="send-backward" disabled={locked} />
-          <ActionMenuItem id="send-to-back" disabled={locked} />
-          <ContextMenuSeparator />
-          <ActionMenuItem id="flip-horizontal" disabled={locked} />
-          <ActionMenuItem id="flip-vertical" disabled={locked} />
-          <ContextMenuSeparator />
-          {standalone ? (
-            <ShapeVisibilityItems frames={shapeFrames} />
-          ) : (
+          {!internal && (
             <>
-              {/* the label says what the toggle does to the whole pick: it
+              {standalone && <MoveToPageMenu frames={shapeFrames} />}
+              <ActionMenuItem id="bring-to-front" disabled={locked} />
+              <ActionMenuItem id="bring-forward" disabled={locked} />
+              <ActionMenuItem id="send-backward" disabled={locked} />
+              <ActionMenuItem id="send-to-back" disabled={locked} />
+              <ContextMenuSeparator />
+              <ActionMenuItem id="flip-horizontal" disabled={locked} />
+              <ActionMenuItem id="flip-vertical" disabled={locked} />
+              <ContextMenuSeparator />
+              {standalone ? (
+                <ShapeVisibilityItems frames={shapeFrames} />
+              ) : (
+                <>
+                  {/* the label says what the toggle does to the whole pick: it
                   shows (unlocks) only once every picked layer is hidden (locked) */}
-              <ActionMenuItem
-                id="toggle-hidden"
-                label={allPickedHidden ? t('stage.show') : t('stage.hide')}
-                disabled={!!frame.locked}
-              />
-              <ActionMenuItem
-                id="toggle-locked"
-                label={allPickedLocked ? t('stage.unlock') : t('stage.lock')}
-                disabled={!!frame.locked}
-              />
+                  <ActionMenuItem
+                    id="toggle-hidden"
+                    label={allPickedHidden ? t('stage.show') : t('stage.hide')}
+                    disabled={!!frame.locked}
+                  />
+                  <ActionMenuItem
+                    id="toggle-locked"
+                    label={allPickedLocked ? t('stage.unlock') : t('stage.lock')}
+                    disabled={!!frame.locked}
+                  />
+                </>
+              )}
             </>
           )}
         </>
@@ -275,7 +304,7 @@ function ElementMenuItems({ frame, selector, hit, onExport }: ElementItemsProps)
           </ContextMenuItem>
         </>
       )}
-      {selector && exists && !readOnly && (
+      {selector && exists && !readOnly && !internal && (
         <>
           <ContextMenuSeparator />
           <ActionMenuItem id="delete" label={t('stage.deleteElement')} tone="danger" disabled={locked} />

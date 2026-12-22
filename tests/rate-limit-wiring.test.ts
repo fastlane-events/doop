@@ -9,13 +9,18 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
  * instead of quietly leaving the tool at its old default.
  */
 
+/* access reads from the server's memory: there is no database here */
+vi.mock('../server/accessReads.ts', () => import('./memoryAccess.ts'))
 vi.mock('../server/db/persist.ts', () => ({
+  readTasks: async () => ({ tasks: [], feedback: [] }),
   saveCanvas: () => {},
   refreshAssetRefs: () => {},
   saveFrame: () => {},
   saveTask: () => {},
   saveFeedback: () => {},
   saveComment: () => {},
+  readComments: async () => [],
+  hasOpenAgentComments: async () => false,
   saveActivity: () => {},
   saveDecision: () => {},
   saveProposal: () => {},
@@ -60,22 +65,28 @@ afterEach(() => {
 })
 
 describe('configurable tool rate limits', () => {
-  it('applies a lowered MCP_UPLOADS_PER_MIN to upload_asset', async () => {
+  it('enforces MCP_UPLOADS_PER_MIN across fresh servers for the same account', async () => {
     vi.stubEnv('MCP_UPLOADS_PER_MIN', '2')
     const { client, canvasId, close } = await connect()
     try {
-      /* the first two tickets are handed out… */
       for (let i = 0; i < 2; i++) {
         const r = await upload(client, canvasId)
         expect(r.isError).toBeFalsy()
         expect(r.raw).toContain('upload_url')
       }
-      /* …and the third hits the cap the env var set, not the built-in 15 */
-      const limited = await upload(client, canvasId)
+    } finally {
+      await close()
+    }
+
+    /* Each HTTP request builds a new server. The same account still uses
+       its existing allowance, even when it uploads to another canvas. */
+    const next = await connect()
+    try {
+      const limited = await upload(next.client, next.canvasId)
       expect(limited.isError).toBe(true)
       expect(limited.raw).toContain('rate limit')
     } finally {
-      await close()
+      await next.close()
     }
   })
 })

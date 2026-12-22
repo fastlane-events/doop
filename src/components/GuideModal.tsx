@@ -11,6 +11,7 @@ import { Textarea } from './ui/textarea'
 import { ListHint, ListMeta, ListRow, ListSection, ListSummary, ListTitle } from './ui/list'
 import { MarkdownBlock, Modal, ModalActions, ModalLede, ModalSpacer, ModalTitle } from './ui/modal'
 import { ConfirmDialog } from './ui/alert-dialog'
+import { getLocale, t as translate, useT } from '@/lib/i18n'
 
 const MAX_GUIDELINE_CHARS = 24_000
 const MAX_TITLE_CHARS = 80
@@ -27,7 +28,7 @@ export function guideTitle(doc: Pick<GuidelineDoc, 'name' | 'title'>): string {
   return doc.title ?? doc.name.replace(/-/g, ' ').replace(/\b\w/g, (ch) => ch.toUpperCase())
 }
 
-export function summarize(markdown: string): string {
+function summarize(markdown: string): string {
   for (const raw of markdown.split('\n')) {
     const line = raw.replace(/^#+\s*/, '').trim()
     if (line) return line.length > 90 ? line.slice(0, 87) + '…' : line
@@ -75,6 +76,7 @@ export function GuideModal({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [confirmDelete, setConfirmDelete] = useState(false)
+  const t = useT()
 
   async function save(slug: string, markdown: string, title?: string, kind?: GuidelineKind) {
     if (busy || !source) return
@@ -85,7 +87,7 @@ export function GuideModal({
       if (markdown.trim() && !creating) setMode('read')
       else onClose()
     } catch (e) {
-      setError(e instanceof Error ? e.message.replace(/^\d+\s*/, '') : 'save failed')
+      setError(e instanceof Error ? e.message.replace(/^\d+\s*/, '') : t('panels.memorySaveFailed'))
     } finally {
       setBusy(false)
     }
@@ -98,19 +100,24 @@ export function GuideModal({
       <>
         {editing ? (
           <>
-            <ModalTitle className="sr-only">{creating ? 'New rule' : 'Edit rule'}</ModalTitle>
+            <ModalTitle className="sr-only">
+              {creating ? t('panels.memoryNewRule') : t('panels.memoryEditRule')}
+            </ModalTitle>
             <Input
+              variant="well"
               inputSize="lg"
-              className="rounded-pill bg-paper font-display text-heading font-semibold focus:ring-0"
+              className="font-display font-semibold md:text-heading"
               autoFocus={creating}
-              placeholder="Name, e.g. “Featured Images”"
+              placeholder={t('panels.memoryNamePlaceholder')}
               value={titleDraft}
               maxLength={MAX_TITLE_CHARS}
               disabled={busy}
               onChange={(e) => setTitleDraft(e.target.value)}
             />
             <div className="flex flex-wrap items-center gap-2.5">
-              <div className={meta}>id: {creating ? slugify(titleDraft) || '…' : doc?.name}</div>
+              <div className={meta}>
+                {t('panels.memoryId')} {creating ? slugify(titleDraft) || '…' : doc?.name}
+              </div>
               <ModalSpacer />
               <Select value={kindDraft} disabled={busy} onValueChange={(v) => setKindDraft(v as GuidelineKind)}>
                 <SelectTrigger size="sm" className="mt-1.5" aria-label="Kind">
@@ -123,9 +130,9 @@ export function GuideModal({
               </Select>
             </div>
             <Textarea
-              className="mt-3 min-h-[38dvh] resize-y rounded-card bg-surface px-4 py-3.5 font-mono text-body/5 focus:ring-0 sm:min-h-[46vh]"
+              className="mt-3 min-h-[38dvh] resize-y rounded-card bg-surface px-4 py-3.5 font-mono leading-relaxed focus:ring-0 sm:min-h-[46vh] md:text-body"
               autoFocus={!creating}
-              placeholder={'# Rules\n\nPalette, fonts, layout recipes, asset URLs…'}
+              placeholder={t('panels.memoryRulePlaceholder')}
               value={draft}
               maxLength={MAX_GUIDELINE_CHARS}
               disabled={busy}
@@ -134,11 +141,11 @@ export function GuideModal({
             {error && <p className={errorText}>{error}</p>}
             <ModalActions className="items-center">
               <span className={meta}>
-                {draft.length.toLocaleString()} / {MAX_GUIDELINE_CHARS.toLocaleString()}
+                {draft.length.toLocaleString(getLocale())} / {MAX_GUIDELINE_CHARS.toLocaleString(getLocale())}
               </span>
               <ModalSpacer />
               <Button variant="ghost" disabled={busy} onClick={() => (creating ? onClose() : setMode('read'))}>
-                Cancel
+                {t('common.cancel')}
               </Button>
               <Button
                 variant="primary"
@@ -149,18 +156,18 @@ export function GuideModal({
                     : save(doc!.name, draft, titleDraft.trim() || undefined, kindDraft)
                 }
               >
-                {busy ? 'Saving…' : 'Save'}
+                {busy ? t('panels.memorySaving') : t('common.save')}
               </Button>
             </ModalActions>
           </>
         ) : !doc ? (
           /* deleted while open (possibly by someone else) */
           <>
-            <ModalTitle className="sr-only">Rule</ModalTitle>
-            <ModalLede>This design guide no longer exists.</ModalLede>
+            <ModalTitle className="sr-only">{t('panels.memoryRule')}</ModalTitle>
+            <ModalLede>{t('panels.memoryGuideGone')}</ModalLede>
             <ModalActions>
               <Button variant="ghost" onClick={onClose}>
-                Close
+                {t('common.close')}
               </Button>
             </ModalActions>
           </>
@@ -189,7 +196,10 @@ export function GuideModal({
               )}
             </div>
             <div className={meta}>
-              edited by {doc.updatedBy} · {new Date(doc.updatedAt).toLocaleString()}
+              {t('panels.memoryEditedBy', {
+                name: doc.updatedBy,
+                date: new Date(doc.updatedAt).toLocaleString(getLocale()),
+              })}
               {!source && badge ? ` — inherited from the ${badge.toLowerCase()}; only its admins can change it` : ''}
             </div>
             <MarkdownBlock>{doc.markdown}</MarkdownBlock>
@@ -198,14 +208,14 @@ export function GuideModal({
               {source && (
                 <>
                   <Button variant="ghost" disabled={busy} onClick={() => setConfirmDelete(true)}>
-                    Delete
+                    {t('common.delete')}
                   </Button>
                   <ConfirmDialog
                     open={confirmDelete}
                     onOpenChange={setConfirmDelete}
-                    title={`Delete “${guideTitle(doc)}”?`}
-                    description="Agents stop designing with this rule from their next task. Its version history is kept, so you can restore it later."
-                    confirmLabel="Delete guide"
+                    title={t('panels.memoryDeleteTitle', { title: guideTitle(doc) })}
+                    description={t('panels.memoryDeleteDescription')}
+                    confirmLabel={t('panels.memoryDeleteConfirm')}
                     destructive
                     onConfirm={() => save(doc.name, '')}
                   />
@@ -213,12 +223,12 @@ export function GuideModal({
               )}
               <ModalSpacer />
               <Button variant="ghost" disabled={busy} onClick={onClose}>
-                Close
+                {t('common.close')}
               </Button>
               {source && (
                 <>
                   <Button variant="ghost" disabled={busy} onClick={() => setMode('history')}>
-                    History
+                    {t('panels.memoryHistory')}
                   </Button>
                   <Button
                     variant="primary"
@@ -231,7 +241,7 @@ export function GuideModal({
                       setMode('edit')
                     }}
                   >
-                    Edit
+                    {t('panels.memoryEdit')}
                   </Button>
                 </>
               )}
@@ -259,13 +269,18 @@ function GuideHistory({
   const [versions, setVersions] = useState<GuidelineVersion[] | null>(null)
   const [previewIdx, setPreviewIdx] = useState<number | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const t = useT()
 
   useEffect(() => {
     let alive = true
     source
       .history(doc.name)
       .then((h) => alive && setVersions(h))
-      .catch((e) => alive && setError(e instanceof Error ? e.message.replace(/^\d+\s*/, '') : 'could not load history'))
+      .catch(
+        (e) =>
+          alive &&
+          setError(e instanceof Error ? e.message.replace(/^\d+\s*/, '') : translate('panels.memoryHistoryFailed')),
+      )
     return () => {
       alive = false
     }
@@ -276,22 +291,25 @@ function GuideHistory({
   return (
     <>
       <div className={modalHead}>
-        <ModalTitle>{guideTitle(doc)} — history</ModalTitle>
+        <ModalTitle>{t('panels.memoryHistoryTitle', { title: guideTitle(doc) })}</ModalTitle>
       </div>
       {error && <p className={errorText}>{error}</p>}
       {preview ? (
         <>
           <div className={meta}>
-            {preview.markdown ? 'saved' : 'deleted'} by {preview.savedBy} · {new Date(preview.savedAt).toLocaleString()}
+            {t(preview.markdown ? 'panels.memorySavedBy' : 'panels.memoryDeletedBy', {
+              name: preview.savedBy,
+              date: new Date(preview.savedAt).toLocaleString(getLocale()),
+            })}
           </div>
           {preview.markdown ? (
             <MarkdownBlock>{preview.markdown}</MarkdownBlock>
           ) : (
-            <ModalLede>This version marks a deletion — there is nothing to show.</ModalLede>
+            <ModalLede>{t('panels.memoryDeletionVersion')}</ModalLede>
           )}
           <ModalActions>
             <Button variant="ghost" disabled={busy} onClick={() => setPreviewIdx(null)}>
-              Back
+              {t('common.back')}
             </Button>
             <ModalSpacer />
             <Button
@@ -299,14 +317,14 @@ function GuideHistory({
               disabled={busy || !preview.markdown || preview.markdown === doc.markdown}
               onClick={() => onRestore(preview.markdown)}
             >
-              {busy ? 'Restoring…' : 'Restore this version'}
+              {busy ? t('panels.memoryRestoring') : t('panels.memoryRestore')}
             </Button>
           </ModalActions>
         </>
       ) : (
         <>
           <div className="mt-3.5 overflow-hidden rounded-card border border-line bg-surface">
-            {versions?.length === 0 && <ModalLede>No versions recorded yet.</ModalLede>}
+            {versions?.length === 0 && <ModalLede>{t('panels.memoryNoVersions')}</ModalLede>}
             {(versions ?? []).map((v, i) => (
               <ListRow
                 key={v.savedAt + v.savedBy}
@@ -315,21 +333,21 @@ function GuideHistory({
               >
                 <ListTitle>
                   {v.markdown === ''
-                    ? 'deleted'
+                    ? t('panels.memoryVersionDeleted')
                     : v.markdown === doc.markdown
-                      ? 'current'
+                      ? t('panels.memoryVersionCurrent')
                       : `v${(versions?.length ?? 0) - i}`}
                 </ListTitle>
                 <ListSummary>{v.markdown ? summarize(v.markdown) : '—'}</ListSummary>
                 <ListMeta>
-                  {v.savedBy} · {new Date(v.savedAt).toLocaleString()}
+                  {v.savedBy} · {new Date(v.savedAt).toLocaleString(getLocale())}
                 </ListMeta>
               </ListRow>
             ))}
           </div>
           <ModalActions>
             <Button variant="ghost" disabled={busy} onClick={onBack}>
-              Back
+              {t('common.back')}
             </Button>
           </ModalActions>
         </>
@@ -376,7 +394,7 @@ export function GuideRow({
 
 /** A whole scope's guides — a workspace's or the install's — for the settings
  *  pages: the list, a "+ New" for those who may write, and the modal. */
-export function GuideList({
+function GuideList({
   docs,
   source,
   hint,
@@ -386,15 +404,16 @@ export function GuideList({
   source: GuideSource | null
   hint: string
 }) {
+  const t = useT()
   /** slug of the open guide, '' = create a new one, null = closed */
   const [open, setOpen] = useState<string | null>(null)
   return (
     <div className="flex flex-col">
       <ListSection>
-        <span>Rules</span>
+        <span>{t('panels.memoryRules')}</span>
         {source && (
           <Button variant="solid" size="sm" className="flex-none" onClick={() => setOpen('')}>
-            + New
+            {t('panels.memoryNew')}
           </Button>
         )}
       </ListSection>

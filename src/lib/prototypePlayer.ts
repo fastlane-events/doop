@@ -3,11 +3,14 @@ import {
   parseInteractions,
   triggerString,
   type Interaction,
+  type OverlayPosition,
+  type OverlaySettings,
   type ProtoTransition,
+  type SideButtonStep,
 } from '../../shared/prototype'
 import type { Canvas, CanvasPageInfo, Frame } from '../../shared/types'
 import { canvasPages, framePageId } from '../../shared/pages'
-import { isCanvasElement as isCanvasElementHtml } from './drawing'
+import { isCanvasElementHtml } from '../../shared/canvasPreview'
 import { readingOrder } from '../../shared/frameOrder'
 
 /** How the two screens of a navigation move: keyframes for the screen coming
@@ -56,17 +59,75 @@ export function transitionFrames(kind: ProtoTransition, back: boolean): Transiti
 export function sanitizeInteraction(raw: unknown): Interaction | null {
   if (!raw || typeof raw !== 'object') return null
   const i = raw as Partial<Interaction>
+  const o: Partial<Record<keyof OverlaySettings, unknown>> =
+    i.overlay && typeof i.overlay === 'object' ? (i.overlay as Partial<Record<keyof OverlaySettings, unknown>>) : {}
+  const flag = (v: unknown) => (typeof v === 'boolean' ? String(v) : null)
   try {
     const [parsed] = parseInteractions({
       on: triggerString({ trigger: i.trigger ?? 'click', delay: i.delay, key: i.key }),
       action: actionString({ action: i.action ?? 'back', target: i.target }),
       transition: typeof i.transition === 'string' ? i.transition : null,
       duration: typeof i.duration === 'number' ? String(i.duration) : null,
+      position: typeof o.position === 'string' ? o.position : null,
+      offset: offsetString(o.offset),
+      closeOutside: flag(o.closeOutside),
+      backdrop: flag(o.backdrop),
     })
     return parsed ?? null
   } catch {
     return null
   }
+}
+
+function offsetString(v: unknown): string | null {
+  if (!v || typeof v !== 'object') return null
+  const { x, y } = v as { x?: unknown; y?: unknown }
+  return typeof x === 'number' && typeof y === 'number' ? `${x},${y}` : null
+}
+
+/** A rect that crossed the sandbox: finite numbers, or null. */
+export function sanitizeRect(raw: unknown): { x: number; y: number; width: number; height: number } | null {
+  if (!raw || typeof raw !== 'object') return null
+  const { x, y, width, height } = raw as Record<string, unknown>
+  const ok = [x, y, width, height].every((n) => typeof n === 'number' && Number.isFinite(n) && Math.abs(n) < 1e6)
+  return ok ? { x: x as number, y: y as number, width: width as number, height: height as number } : null
+}
+
+/** A screen's box on the player's stage, in stage px. */
+export interface StageBox {
+  left: number
+  top: number
+  width: number
+  height: number
+}
+
+/**
+ * Where an overlay's top-left goes on the stage, or null for a centred one
+ * (the stage centres it itself). `base` is the box of the screen under the
+ * overlays and `size` the overlay's drawn size. An edge or corner position
+ * sits against that screen's edges; an anchored one at `anchor`, the
+ * trigger's top-left plus the offset in the base screen's design px,
+ * which may run past the screen's edges.
+ */
+export function overlayPlacement(
+  position: OverlayPosition,
+  base: StageBox,
+  baseScale: number,
+  size: { width: number; height: number },
+  anchor: { x: number; y: number } | undefined,
+): { left: number; top: number } | null {
+  if (position === 'center') return null
+  if (position === 'anchor')
+    return anchor ? { left: base.left + anchor.x * baseScale, top: base.top + anchor.y * baseScale } : null
+  const [v, h] = position.split('-') as ['top' | 'bottom', 'left' | 'center' | 'right']
+  const left =
+    h === 'left'
+      ? base.left
+      : h === 'right'
+        ? base.left + base.width - size.width
+        : base.left + (base.width - size.width) / 2
+  const top = v === 'top' ? base.top : base.top + base.height - size.height
+  return { left, top }
 }
 
 /** The scale that fits a frame inside the viewport, letterboxed. */
@@ -75,14 +136,12 @@ export function fitScale(frame: { width: number; height: number }, viewport: { w
   return Math.min(viewport.w / frame.width, viewport.h / frame.height)
 }
 
-/** How the player sizes a screen against its viewport: at its design size,
- *  resized to the viewport (the document reflows), scaled to the width
- *  (scrolling down), shrunk to fit whole (letterboxed, never enlarged, as
- *  Figma's "Fit width and height") or scaled to cover (cropped). */
-export const PROTO_SCALINGS = ['actual', 'responsive', 'fit-width', 'fit', 'fill'] as const
+/** Auto fits ordinary screens whole and lets long pages scroll at their design
+ *  width or narrower. The explicit modes always keep the viewer's choice. */
+const PROTO_SCALINGS = ['auto', 'actual', 'responsive', 'fit-width', 'fit', 'fill'] as const
 export type ProtoScaling = (typeof PROTO_SCALINGS)[number]
 
-export const DEFAULT_PROTO_SCALING: ProtoScaling = 'fit'
+const DEFAULT_PROTO_SCALING: ProtoScaling = 'auto'
 
 export function isProtoScaling(value: unknown): value is ProtoScaling {
   return (PROTO_SCALINGS as readonly unknown[]).includes(value)
@@ -116,26 +175,47 @@ export interface ScreenLayout {
   scale: number
 }
 
+/** A screen as the stage lays it out: whether the box around it scrolls a
+ *  screen larger than the stage, or clips it (Fill's crop, Fit's letterbox). */
+export interface StageLayout extends ScreenLayout {
+  scrolls: boolean
+}
+
+/* Use the design's proportions so a window resize cannot switch modes.
+   A 20:9 phone still fits whole. Taller pages scroll if they need to. */
+const LONG_PAGE_ASPECT = 20 / 9
+
+/** `scrollbar`: the width a vertical scrollbar takes from a scrolling
+ *  stage, so a long page fitted to the width leaves it room. */
 export function screenLayout(
   frame: { width: number; height: number },
   viewport: { w: number; h: number },
   scaling: ProtoScaling,
-): ScreenLayout {
+  scrollbar = 0,
+): StageLayout {
   const size = { width: frame.width, height: frame.height }
-  if (frame.width <= 0 || frame.height <= 0) return { ...size, scale: 1 }
+  if (frame.width <= 0 || frame.height <= 0) return { ...size, scale: 1, scrolls: false }
   switch (scaling) {
     case 'actual':
-      return { ...size, scale: 1 }
+      return { ...size, scale: 1, scrolls: true }
     case 'responsive':
-      return { width: Math.max(1, viewport.w), height: Math.max(1, viewport.h), scale: 1 }
+      return { width: Math.max(1, viewport.w), height: Math.max(1, viewport.h), scale: 1, scrolls: true }
     case 'fit-width':
-      return { ...size, scale: viewport.w / frame.width }
+      return { ...size, scale: viewport.w / frame.width, scrolls: true }
     case 'fill':
-      return { ...size, scale: Math.max(viewport.w / frame.width, viewport.h / frame.height) }
+      return { ...size, scale: Math.max(viewport.w / frame.width, viewport.h / frame.height), scrolls: false }
+    case 'auto': {
+      if (frame.height / frame.width > LONG_PAGE_ASPECT) {
+        const widthScale = Math.min(1, viewport.w / frame.width)
+        if (frame.height * widthScale > viewport.h) {
+          const available = Math.max(1, viewport.w - scrollbar)
+          return { ...size, scale: Math.min(1, available / frame.width), scrolls: true }
+        }
+      }
+      return { ...size, scale: Math.min(1, fitScale(frame, viewport)), scrolls: false }
+    }
     case 'fit':
-      /* a screen smaller than the player stays at its design size: blown up,
-         a phone screen on a big monitor reads blurry and huge */
-      return { ...size, scale: Math.min(1, fitScale(frame, viewport)) }
+      return { ...size, scale: Math.min(1, fitScale(frame, viewport)), scrolls: false }
   }
 }
 
@@ -170,6 +250,35 @@ export function historyStep(stack: readonly ProtoPlace[], target: ProtoPlace): '
   if (top && prev && prev.depth === target.depth && prev.frameId === target.frameId && top.depth === prev.depth + 1)
     return 'back'
   return 'jump'
+}
+
+/** Where the player stands when a mouse's side button comes up. */
+export interface SideButtonPlace {
+  /** the depth of the screen on top */
+  depth: number
+  /** an overlay is open over it */
+  overlay: boolean
+  /** the full-page route, whose screens are browser history entries */
+  history: boolean
+  /** the desktop app, where the history behind the prototype is the last tab */
+  shell: boolean
+}
+
+/** What a mouse's Back or Forward button does in the player: the player's own
+ *  Back (`back`: close the overlay, else one screen back), a step of the
+ *  browser's history, or nothing. Presenting over the editor only Back does
+ *  anything. On the full page the screens are history entries: Forward is the
+ *  history's, and so is Back while an earlier screen is behind this one. The
+ *  depth says so, not the player's stack, which Restart empties while the
+ *  entries stay. Back on the first screen leaves, as the browser's own Back
+ *  does, except in the desktop app, where it would switch tabs. */
+export function sideButtonMove(
+  direction: SideButtonStep,
+  place: SideButtonPlace,
+): 'back' | 'history-back' | 'history-forward' | 'none' {
+  if (direction === 'forward') return place.history ? 'history-forward' : 'none'
+  if (place.overlay || !place.history) return 'back'
+  return place.depth > 0 || !place.shell ? 'history-back' : 'none'
 }
 
 /** A frame a viewer can go to: not hidden, and not a standalone shape on the canvas. */

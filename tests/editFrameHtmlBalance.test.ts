@@ -6,6 +6,8 @@ vi.mock('../server/db/persist.ts', () => ({
   saveTask: () => {},
   saveFeedback: () => {},
   saveComment: () => {},
+  readComments: async () => [],
+  hasOpenAgentComments: async () => false,
   saveActivity: () => {},
   saveDecision: () => {},
   saveProposal: () => {},
@@ -17,15 +19,27 @@ vi.mock('../server/db/persist.ts', () => ({
   saveComponent: () => {},
   saveCanvasCopy: async () => {},
   frameWritePending: () => false,
+  componentWritePending: () => false,
   saveFrameVersion: (version: { html: string }) => void versions.push(version),
 }))
 vi.mock('../server/fonts.ts', () => ({ fontsForCanvas: () => [] }))
+/* canvas-actors: a canvas in `claimed` has its writes committed by its actor, played by the test */
+const { claimed, runOnActor } = vi.hoisted(() => ({ claimed: new Set<string>(), runOnActor: vi.fn() }))
+vi.mock('../server/actorFrames.ts', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../server/actorFrames.ts')>()),
+  isActorCanvas: (canvasId: string) => claimed.has(canvasId),
+}))
+vi.mock('../server/actorHost.ts', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../server/actorHost.ts')>()),
+  runOnActor,
+}))
+
 const actions = await import('../server/actions.ts')
 const { store } = await import('../server/store.ts')
 const { runComponentTool } = await import('../server/componentTools.ts')
 const { runCanvasWrite, wireCanvasWrites } = await import('../server/canvasWrites.ts')
 const { compactFrameHtml, unbalancedProblem } = await import('../server/componentActions.ts')
-const { tagBalance } = await import('../server/componentEngine.ts')
+const { tagBalance } = await import('../shared/componentEngine.ts')
 const { runOperation } = await import('../server/workBudget.ts')
 
 /**
@@ -53,7 +67,7 @@ async function canvasWith(components: Record<string, string>) {
         canRead: () => true,
         canEdit: () => true,
         userId: undefined,
-        readableCanvases: () => [],
+        readableCanvases: async () => [],
       },
     )
     if (!outcome.ok) throw new Error(outcome.error)
@@ -176,6 +190,23 @@ describe('edit_frame_html keeps <doop-use> and <template> balanced', () => {
       'new_str closes a <doop-use> before opening one where old_str does not',
     )
     expect(store.getFrame(frameId)!.html).toBe(before)
+  })
+
+  it('refuses it on a canvas whose writes its actor commits, before the actor is asked', async () => {
+    const { canvasId, frameId } = await screen()
+    claimed.add(canvasId)
+    try {
+      const answer = await edit(
+        canvasId,
+        frameId,
+        '<p id="target">replace me</p>',
+        '</doop-use><doop-use component="Panel">',
+      )
+      expect(!answer.ok && 'unbalanced' in answer).toBe(true)
+      expect(runOnActor).not.toHaveBeenCalled()
+    } finally {
+      claimed.delete(canvasId)
+    }
   })
 
   it('takes an edit whose find text and replacement close and reopen alike', async () => {

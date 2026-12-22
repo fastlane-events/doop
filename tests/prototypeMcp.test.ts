@@ -6,7 +6,11 @@ import { store } from '../server/store.ts'
 import type { Canvas, Frame } from '../shared/types.ts'
 
 /* persistence is mocked: the tools' effect on the in-memory canvas is the contract */
+/* access reads from the server's memory: there is no database here */
+vi.mock('../server/accessReads.ts', () => import('./memoryAccess.ts'))
 vi.mock('../server/db/persist.ts', () => ({
+  frameCanvasId: async () => undefined,
+  readTasks: async () => ({ tasks: [], feedback: [] }),
   saveCanvas: () => {},
   refreshAssetRefs: () => {},
   saveFrame: () => {},
@@ -86,6 +90,30 @@ it('lists interactions and flags targets that are not on the canvas', async () =
   expect(data.interactions[1]!.problem).toContain('ghost')
 })
 
+it('checks swap-overlay targets and reports overlay settings', async () => {
+  const other = canvas.frames.find((f) => f.id === 'other')!
+  other.html =
+    '<button data-doop-on="click" data-doop-action="swap-overlay:home" data-doop-overlay-position="anchor" data-doop-overlay-offset="0,40">Menu</button>' +
+    '<button data-doop-on="click" data-doop-action="swap-overlay:phantom">Gone</button>'
+  const result = await client.callTool({ name: 'get_prototype', arguments: { canvas_id: canvas.id, agent_name: 'A' } })
+  const data = payload(result) as {
+    interactions: { frameId: string; action: string; targetName?: string | null; problem?: string; overlay?: unknown }[]
+  }
+  const swaps = data.interactions.filter((i) => i.frameId === 'other')
+  expect(swaps).toEqual([
+    expect.objectContaining({
+      action: 'swap-overlay:home',
+      targetName: 'HOME',
+      overlay: { position: 'anchor', offset: '0,40' },
+    }),
+    expect.objectContaining({ action: 'swap-overlay:phantom', targetName: null }),
+  ])
+  expect(swaps[0]!.problem).toBeUndefined()
+  expect(swaps[1]!.problem).toContain('phantom')
+  /* a centred overlay at its defaults says nothing more */
+  expect(data.interactions.find((i) => i.action === 'overlay:ghost')).not.toHaveProperty('overlay')
+})
+
 it('sets the flow start, validating the frame and its page', async () => {
   const unknown = await client.callTool({
     name: 'set_prototype_start',
@@ -132,6 +160,26 @@ it('sets the flow start, validating the frame and its page', async () => {
   expect(canvas.pages![0]).toEqual({ id: 'one', name: 'Renamed' })
 })
 
+it('links to the selected page through start changes, including an inferred page and a clear', async () => {
+  const pageId = 'two & three/#?'
+  canvas.pages![1]!.id = pageId
+  canvas.frames[2]!.pageId = pageId
+  const read = payload(
+    await client.callTool({ name: 'get_prototype', arguments: { canvas_id: canvas.id, agent_name: 'A' } }),
+  )
+  const base = String(read.prototype_url)
+  expect(base.endsWith('/c/mcp-proto/proto')).toBe(true)
+  const url = `${base}?page=${encodeURIComponent(pageId)}`
+  expect(read.pages).toMatchObject([{ prototype_url: `${base}?page=one` }, { prototype_url: url }])
+  for (const args of [{ frame_id: 'other' }, { frame_id: null, pageId }]) {
+    const result = await client.callTool({
+      name: 'set_prototype_start',
+      arguments: { canvas_id: canvas.id, agent_name: 'A', ...args },
+    })
+    expect(payload(result).prototype_url).toBe(url)
+  }
+})
+
 it('paints a page through set_page_background and clears it again', async () => {
   const bad = await client.callTool({
     name: 'set_page_background',
@@ -155,7 +203,7 @@ it('paints a page through set_page_background and clears it again', async () => 
     name: 'set_page_background',
     arguments: { canvas_id: canvas.id, color: null, agent_name: 'A' },
   })
-  /* no page_id means the first page, which had no colour: a no-op there */
+  /* no page_id means the first page, which had no color: a no-op there */
   expect(payload(cleared).pages).toEqual([
     { id: 'one', name: 'One' },
     { id: 'two', name: 'Two', background: '#1e1e1e' },

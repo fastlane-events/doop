@@ -125,6 +125,24 @@ export const workspace = {
   libraryPublishAdmins: 'Owner and admins only',
   libraryPublishSaved: 'Library publishing updated',
   libraryPublishFailed: 'Couldn’t change who can publish',
+  statusesTitle: 'Frame statuses',
+  statusesDescription:
+    'The statuses frames move through on this workspace’s canvases, shown in the Inspector and to agents. Rename them, add your own and reorder them; every status belongs to a fixed category, which is what sign-off, automations and agents go by.',
+  statusesDraftMeaning: 'Not yet in front of anyone',
+  statusesReviewMeaning: 'Someone should look at it',
+  statusesApprovedMeaning: 'Signed off: OK to build',
+  statusesDoneMeaning: 'Implemented',
+  statusesNewName: 'New status',
+  statusesName: 'Status name',
+  statusesColor: 'Colour of {name}',
+  statusesMoveUp: 'Move {name} up',
+  statusesMoveDown: 'Move {name} down',
+  statusesRemove: 'Remove {name}',
+  statusesAdd: 'Add status',
+  statusesReset: 'Reset to defaults',
+  statusesRemoveHint: 'Frames in a removed status move to the first status of its category.',
+  statusesSaved: 'Frame statuses saved',
+  statusesFailed: 'Couldn’t save the frame statuses',
   linkSharing: 'Link sharing',
   linkSharingAria: 'Whether canvases can be shared outside the workspace',
   linkSharingAllowed: 'Owners can share by link',
@@ -156,6 +174,16 @@ export const workspace = {
   openDesktop: 'Open Doop Desktop',
   codexNeedsDesktop:
     'Requires the updated Doop desktop app. Click Add to Codex there to finish setup. If the app doesn’t open, use the manual setup below.',
+
+  /* Vibe */
+  vibeManual: 'Run this in a terminal with the Vibe CLI installed:',
+  vibeAdding: 'Adding Doop…',
+  vibeAdded: 'Added to Vibe',
+  vibeAdd: 'Add to Vibe',
+  vibeConfigured: 'Doop is configured. Open a new Vibe session, then sign in to Doop when prompted.',
+  vibeUpdateDesktop: 'Update Doop Desktop to add Vibe directly, or use the manual setup below.',
+  vibeNeedsDesktop:
+    'Requires the updated Doop desktop app. Click Add to Vibe there to finish setup. If the app doesn’t open, use the manual setup below.',
 
   /* Claude Desktop */
   claudeOpening: 'Opening Claude…',

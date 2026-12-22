@@ -10,7 +10,7 @@ export default meta
 
 type Story = StoryObj<typeof meta>
 
-const COLOURS: { token: string; cls: string; role: string }[] = [
+const COLORS: { token: string; cls: string; role: string }[] = [
   { token: '--paper', cls: 'bg-paper', role: 'the canvas and page ground' },
   { token: '--paper-deep', cls: 'bg-paper-deep', role: 'pressed or selected row fill' },
   { token: '--sub', cls: 'bg-sub', role: 'filled wells: the rail, field backgrounds' },
@@ -27,10 +27,10 @@ const COLOURS: { token: string; cls: string; role: string }[] = [
   { token: '--warning', cls: 'bg-warning', role: 'needs attention' },
 ]
 
-export const Colours: Story = {
+export const Colors: Story = {
   render: () => (
     <div className="grid max-w-[720px] grid-cols-1 gap-2 sm:grid-cols-2">
-      {COLOURS.map((c) => (
+      {COLORS.map((c) => (
         <div key={c.token} className="flex items-center gap-3 rounded-card bg-surface p-2.5 shadow-ring">
           <span className={cn('size-9 flex-none rounded-control shadow-[inset_0_0_0_1px_rgba(0,0,0,0.08)]', c.cls)} />
           <span className="min-w-0">
@@ -53,6 +53,7 @@ const STEPS: { cls: string; px: string; role: string }[] = [
   { cls: 'text-label', px: '12', role: 'chrome labels' },
   { cls: 'text-caption', px: '11', role: 'timestamps, counts, section labels' },
   { cls: 'text-micro', px: '10', role: 'mono captions, key caps, badges' },
+  { cls: 'text-badge', px: '8', role: 'an unread count, the initial on a 16px face' },
 ]
 
 const FACES = [
@@ -136,6 +137,8 @@ const RADII = [
   ['rounded-pill', '10px', 'chips and pills'],
   ['rounded-card', '12px', 'cards and tiles'],
   ['rounded-panel', '14px', 'floating panels and modals'],
+  ['rounded-pin', '50% 50% 50% 4px', 'a comment pin on the canvas'],
+  ['rounded-flag', '999px 999px 999px 4px', "a cursor's name flag"],
 ] as const
 
 const SHADOWS = [

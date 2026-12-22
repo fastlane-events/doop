@@ -3,7 +3,9 @@
    find does it across a styled run, it is two matches here, which is what a
    replace can change safely). Pure: HTML in, matches or HTML out. */
 
-import { elementPath, LOCK_ATTR } from '../layers'
+import { elementPath } from '../layers'
+import { USE_TAG } from '../../../shared/components'
+import { DOOP_ATTR } from '../../../shared/doopAttrs'
 
 const SKIPPED = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'TITLE', 'TEXTAREA'])
 
@@ -18,7 +20,7 @@ export interface TextMatch {
   before: string
   text: string
   after: string
-  /** inside a locked layer: found, never replaced */
+  /** found but protected from a direct HTML replacement */
   locked: boolean
 }
 
@@ -40,8 +42,9 @@ function textNodes(doc: Document): Text[] {
   return out
 }
 
-/* a locked layer, and everything inside it, takes no edits */
-const isLocked = (node: Text) => !!node.parentElement?.closest(`[${LOCK_ATTR}]`)
+// Linked text is searchable. Only the guarded editor can change its assignments.
+const protectedText = `[${DOOP_ATTR.locked}], [${DOOP_ATTR.instance}], [${DOOP_ATTR.lostUse}], ${USE_TAG}`
+const isLocked = (node: Text) => !!node.parentElement?.closest(protectedText)
 
 /** Every match of `query` in `text`, left to right, never overlapping, as
  *  offsets and lengths in `text` itself. Matched by a case-insensitive
@@ -80,7 +83,7 @@ export function findInHtml(html: string, query: string, { matchCase = false }: F
 
 /** The frame's HTML with `query` replaced: every match, or only the
  *  `only`-th (0-based, in the order `findInHtml` lists them). Matches in
- *  locked layers are counted, so the numbering agrees with the search, and
+ *  protected layers are counted, so the numbering agrees with the search, and
  *  left as they are. Null when nothing was replaced. */
 export function replaceInHtml(
   html: string,
@@ -106,6 +109,7 @@ export function replaceInHtml(
       continue
     }
     for (const { at, length } of picked) {
+      if (node.data.slice(at, at + length) === replacement) continue
       node.replaceData(at, length, replacement)
       count++
     }

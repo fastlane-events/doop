@@ -8,12 +8,11 @@ import type { Frame } from '../../../shared/types'
 import { canvasPages } from '../../../shared/pages'
 import { readingOrder } from '../../../shared/frameOrder'
 import { normalizeRotation } from '../../../shared/frameRotation'
-import { api } from '../api'
 import { t } from '../i18n'
 import { canEditOpenCanvas, pickedSelectors, useStore } from '../store'
 import { currentPageCanvas } from '../pages'
 import { LAYER_TEXT_PROPERTIES } from '../richText'
-import { recordUpdates, trackSave } from '../history'
+import { commitFrameBatch } from '../frameMutations'
 import { isCanvasElement } from '../drawing'
 import {
   computedStyles,
@@ -107,28 +106,12 @@ const notice = (text: string) => useStore.getState().pushNotice(text)
 type FramePatch = Partial<Pick<Frame, 'x' | 'y' | 'width' | 'height' | 'rotation'>>
 
 /** Patch several frames as one undo step and one save each. */
-export function patchFrames(changes: { frame: Frame; patch: FramePatch }[]) {
+function patchFrames(changes: { frame: Frame; patch: FramePatch }[]) {
   const real = changes.filter(({ frame, patch }) =>
     (Object.keys(patch) as (keyof FramePatch)[]).some((k) => frame[k] !== patch[k]),
   )
   if (!real.length) return
-  recordUpdates(
-    real.map(({ frame, patch }) => {
-      const before: FramePatch = {}
-      for (const k of Object.keys(patch) as (keyof FramePatch)[]) before[k] = frame[k] as never
-      return { frameId: frame.id, before, after: patch }
-    }),
-  )
-  const store = useStore.getState()
-  for (const { frame, patch } of real) store.patchFrameLocal(frame.id, patch)
-  trackSave(
-    Promise.all(
-      real.map(({ frame, patch }) =>
-        /* a straight frame keeps no rotation, which JSON would drop: send 0 */
-        api.updateFrame(frame.id, 'rotation' in patch ? { ...patch, rotation: patch.rotation ?? 0 } : patch),
-      ),
-    ).catch(console.error),
-  )
+  commitFrameBatch(real.map(({ frame, patch }) => ({ frameId: frame.id, before: frame, after: patch })))
 }
 
 const boxOf = (f: Frame): Box => ({ x: f.x, y: f.y, width: f.width, height: f.height })
@@ -157,12 +140,12 @@ async function arrangeLayers(p: Picked, place: (boxes: Box[]) => Spot[], min = 2
   if (items.length < min) return false
   const spots = place(items.map(({ info }) => info.rect))
   await Promise.all(
-    items.map(({ selector, info }, i) => {
+    items.map(async ({ selector, info }, i) => {
       const dx = spots[i]!.x - info.rect.x
       const dy = spots[i]!.y - info.rect.y
-      if (Math.abs(dx) < 0.01 && Math.abs(dy) < 0.01) return null
+      if (Math.abs(dx) < 0.01 && Math.abs(dy) < 0.01) return
       /* `move` places the layer's box in frame px, the space the boxes were read in */
-      return editElementGeometry(p.frame.id, selector, { kind: 'move', x: spots[i]!.x, y: spots[i]!.y })
+      await editElementGeometry(p.frame.id, selector, { kind: 'move', x: spots[i]!.x, y: spots[i]!.y })
     }),
   )
   return true
@@ -642,11 +625,11 @@ export async function addAutoLayout(): Promise<boolean> {
          first child's leading and the last one's trailing margin stay */
       const last = children.length - 1
       await Promise.all(
-        children.map((child, i) => {
+        children.map(async (child, i) => {
           const patch: StylePatch = {}
           if (i > 0) patch[lead] = '0px'
           if (i < last) patch[trail] = '0px'
-          return Object.keys(patch).length ? styleElement(frame.id, child, patch) : null
+          if (Object.keys(patch).length) await styleElement(frame.id, child, patch)
         }),
       )
       return true
@@ -697,7 +680,7 @@ export function removeAutoLayout(): boolean {
 /* ---- styles on the picked layers ---- */
 
 /** The same inline styles on every picked layer, saved as one edit. */
-export function styleEach(styles: StylePatch | ((info: ElementInfo) => StylePatch | null)): boolean {
+function styleEach(styles: StylePatch | ((info: ElementInfo) => StylePatch | null)): boolean {
   const p = pickedLayers()
   if (!p || p.frame.locked) return false
   for (const selector of p.selectors) {
@@ -812,13 +795,13 @@ export function pasteProperties(): boolean {
   return true
 }
 
-/* ---- pick a colour from anywhere on screen ---- */
+/* ---- pick a color from anywhere on screen ---- */
 
 type EyeDropperCtor = new () => { open(): Promise<{ sRGBHex: string }> }
 
 export const canPickColor = () => typeof (window as { EyeDropper?: EyeDropperCtor }).EyeDropper === 'function'
 
-/** ⌃C: the eyedropper. The colour fills the picked layers (text layers take
+/** ⌃C: the eyedropper. The color fills the picked layers (text layers take
  *  it as their ink) and lands on the clipboard either way. */
 export async function pickColor(): Promise<void> {
   const Dropper = (window as { EyeDropper?: EyeDropperCtor }).EyeDropper
@@ -966,8 +949,5 @@ export function stepPage(dir: 1 | -1): boolean {
 export function saveFramesHtml(changes: { frame: Frame; html: string }[]) {
   const real = changes.filter(({ frame, html }) => !frame.locked && frame.html !== html)
   if (!real.length) return
-  recordUpdates(real.map(({ frame, html }) => ({ frameId: frame.id, before: { html: frame.html }, after: { html } })))
-  const store = useStore.getState()
-  for (const { frame, html } of real) store.patchFrameLocal(frame.id, { html })
-  trackSave(Promise.all(real.map(({ frame, html }) => api.updateFrame(frame.id, { html }))).catch(console.error))
+  commitFrameBatch(real.map(({ frame, html }) => ({ frameId: frame.id, before: frame, after: { html } })))
 }

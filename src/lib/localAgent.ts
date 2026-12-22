@@ -1,14 +1,24 @@
 import { create } from 'zustand'
 import { api, ApiError } from './api'
 import { useStore } from './store'
-import type { LocalAgentJob, LocalAgentPreference, LocalAgentResult } from '../../shared/localAgent'
+import type { LocalAgentJob, LocalAgentKind, LocalAgentPreference, LocalAgentResult } from '../../shared/localAgent'
+import { readyCliAgents, refreshCliAgents, resetCliAgents, runCliAgentJob, stopCliAgentJob } from './cliAgents'
 
-type NativeStatus = {
+export type NativeStatus = {
   installed: boolean
   connected: boolean
   enabled: boolean
   email?: string
   plan?: string
+  /** how Claude Code signs in, as `claude auth status` words it: `claude.ai`, `api_key`, `api_key_helper`,
+   *  `oauth_token` or `third_party` */
+  authMethod?: string
+  /** `firstParty`, or the cloud provider a `third_party` login goes through (`bedrock`, `vertex`, `foundry`) */
+  apiProvider?: string
+  /** the login reaches the model through a gateway (an `ANTHROPIC_BASE_URL`) */
+  gateway?: boolean
+  /** the "Claude subscription only" switch: API keys and providers are kept out of every run */
+  subscriptionOnly?: boolean
   /** the Claude Code found is too old to report or complete a sign-in */
   outdated?: boolean
   cliPath?: string
@@ -23,6 +33,7 @@ type Bridge = {
   __DOOP_CLAUDE_CLI__?: boolean
   __DOOP_CLAUDE_INSTALL__?: boolean
   __DOOP_CLAUDE_CHOOSE__?: boolean
+  __DOOP_CLAUDE_LOGIN__?: boolean
   __TAURI__?: {
     core: { invoke: <T>(command: string, args?: Record<string, unknown>) => Promise<T> }
     event: { listen: <T>(name: string, callback: (event: { payload: T }) => void) => Promise<() => void> }
@@ -32,6 +43,8 @@ const bridge = globalThis as Bridge
 export const canInstallClaude = () => bridge.__DOOP_CLAUDE_INSTALL__ === true
 export const hasLocalClaude = () => bridge.__DOOP_CLAUDE_CLI__ === true
 export const canChooseClaude = () => bridge.__DOOP_CLAUDE_CHOOSE__ === true
+/** the shell has the "Claude subscription only" switch; older ones only ever ran on a subscription */
+export const canChooseLogin = () => bridge.__DOOP_CLAUDE_LOGIN__ === true
 
 export function invokeClaude<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   if (!hasLocalClaude() || !bridge.__TAURI__)
@@ -43,9 +56,11 @@ export const useLocalAgent = create<{
   preference: LocalAgentPreference | null
   native: NativeStatus | null
   running: boolean
+  /** what the task under way, or the last one, ran on; null before any */
+  agent: LocalAgentKind | null
   progress: string
   error: string
-}>(() => ({ preference: null, native: null, running: false, progress: '', error: '' }))
+}>(() => ({ preference: null, native: null, running: false, agent: null, progress: '', error: '' }))
 
 /** `fresh` asks the login shell again for the `claude` it runs (the Refresh button). */
 export async function refreshLocalAgent(userId: string, fresh = false) {
@@ -69,6 +84,12 @@ export async function selectLocalAgent(userId: string, preference: LocalAgentPre
   useStore.getState().allowanceChanged()
 }
 
+/** Flips the "Claude subscription only" switch on this computer, then reads which login now applies. */
+export async function setSubscriptionOnly(userId: string, enabled: boolean) {
+  await invokeClaude('claude_subscription_only', { enabled })
+  await refreshLocalAgent(userId)
+}
+
 export async function disconnectLocalAgent(userId: string) {
   const current = useLocalAgent.getState().preference
   await api.setLocalAgent({ enabled: false, model: current?.model ?? 'default', effort: current?.effort })
@@ -87,25 +108,33 @@ export function startLocalAgent(userId: string): () => void {
   let polling = false
   let activeId: string | null = null
   let completed: { id: string; result: LocalAgentResult } | null = null
-  let unlisten: (() => void) | undefined
-  useLocalAgent.setState({ preference: null, native: null, running: false, progress: '', error: '' })
-  bridge
-    .__TAURI__!.event.listen<{ id: string; text: string }>('claude-progress', ({ payload }) => {
-      if (!disposed && payload.id === activeId)
-        useLocalAgent.setState((s) => ({ progress: (s.progress + payload.text).slice(-6000) }))
-    })
-    .then((stop) => {
-      if (disposed) stop()
-      else unlisten = stop
-    })
-    .catch(() => {})
+  const unlisten: (() => void)[] = []
+  useLocalAgent.setState({ preference: null, native: null, running: false, agent: null, progress: '', error: '' })
+  resetCliAgents()
+  /* Claude Code and the CLI agents report progress on events of their own */
+  for (const event of ['claude-progress', 'cli-agent-progress'])
+    bridge
+      .__TAURI__!.event.listen<{ id: string; text: string }>(event, ({ payload }) => {
+        if (!disposed && payload.id === activeId)
+          useLocalAgent.setState((s) => ({ progress: (s.progress + payload.text).slice(-6000) }))
+      })
+      .then((stop) => {
+        if (disposed) stop()
+        else unlisten.push(stop)
+      })
+      .catch(() => {})
+  const stopRuns = () => Promise.all([invokeClaude('claude_stop'), stopCliAgentJob()])
 
   const launch = async (job: LocalAgentJob) => {
     activeId = job.id
-    useLocalAgent.setState({ running: true, progress: '', error: '' })
+    const agent = job.agent ?? 'claude'
+    useLocalAgent.setState({ running: true, agent, progress: '', error: '' })
     let result: LocalAgentResult
     try {
-      result = await invokeClaude<LocalAgentResult>('claude_run', { userId, job })
+      result =
+        agent === 'claude'
+          ? await invokeClaude<LocalAgentResult>('claude_run', { userId, job })
+          : await runCliAgentJob<LocalAgentResult>(userId, job)
     } catch (error) {
       result = { success: false, text: String(error) }
     }
@@ -121,10 +150,15 @@ export function startLocalAgent(userId: string): () => void {
     try {
       const native = useLocalAgent.getState().native
       if (!native) {
-        await refreshLocalAgent(userId)
+        await Promise.all([refreshLocalAgent(userId), refreshCliAgents(userId)])
         return
       }
-      if (!native.enabled || !native.connected) return
+      /* what this computer can run now: Claude Code, and each CLI agent connected here */
+      const agents: LocalAgentKind[] = [
+        ...(native.enabled && native.connected ? (['claude'] as const) : []),
+        ...readyCliAgents(),
+      ]
+      if (agents.length === 0) return
       if (completed) {
         try {
           await api.finishLocalAgent(completed.id, deviceId, completed.result)
@@ -134,10 +168,10 @@ export function startLocalAgent(userId: string): () => void {
         completed = null
         activeId = null
       }
-      const { job, enabled } = await api.pollLocalAgent(deviceId)
+      const { job, enabled } = await api.pollLocalAgent(deviceId, agents)
       if (disposed) return
       if ((!enabled || !job || job.id !== activeId) && activeId) {
-        await invokeClaude('claude_stop')
+        await stopRuns()
         return
       }
       if (job && !activeId) void launch(job)
@@ -154,9 +188,9 @@ export function startLocalAgent(userId: string): () => void {
   return () => {
     disposed = true
     window.clearInterval(timer)
-    unlisten?.()
+    for (const stop of unlisten) stop()
     // Revocation on the server follows lease expiry; never send the old user's
     // result using a newly signed-in browser session.
-    invokeClaude('claude_stop').catch(() => {})
+    stopRuns().catch(() => {})
   }
 }

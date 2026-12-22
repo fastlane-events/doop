@@ -1,7 +1,8 @@
+import { designRect } from './bleed'
 import type { ElementInfo, FrameFill } from '../lib/frameBridge'
 import { isLocked, styleTarget } from './dom'
 import { colorAlphaOf, px } from './cssValues'
-import { designRect, elementGeometry, renderedBox, renderScale } from './geometry'
+import { elementGeometry, renderedBox, renderScale } from './geometry'
 import { imageFill } from './images'
 import { isTextBlock, textStyleSummary } from './text'
 import { vectorInfo } from './vector'
@@ -26,6 +27,35 @@ function dimensionValue(el: Element, axis: 'width' | 'height', cs: CSSStyleDecla
    panel, and the CSS it writes, keep the names every engine reads */
 function flexAlignment(value: string): string {
   return value.replace(/flow-(start|end)/, 'flex-$1')
+}
+
+// Read the parallel background lists together. Short lists repeat across images.
+function background(el: HTMLElement, cs: CSSStyleDeclaration, inline: Record<string, string>) {
+  const image = imageFill(el, cs)
+  const shorthand = el.style.background
+  if (!el.style.backgroundImage && shorthand.includes('var(')) {
+    inline.background = shorthand
+    // A custom property may contain the entire shorthand. Reuse its
+    // reference only when it also parses as the corresponding longhand.
+    const name = /^var\(\s*(--[\w-]+)\s*\)$/.exec(shorthand)?.[1]
+    if (name) {
+      const value = cs.getPropertyValue(name)
+      if (CSS.supports('color', value)) inline['background-color'] = shorthand
+      else if (CSS.supports('background-image', value)) inline['background-image'] = shorthand
+    }
+  }
+  const backgroundImage = cs.backgroundImage !== 'none' ? cs.backgroundImage : undefined
+  const backgroundLayers: Record<string, string> = {}
+  if (backgroundImage || el.style.backgroundSize || el.style.backgroundPosition) {
+    for (const name of ['size', 'position', 'repeat', 'origin', 'clip', 'attachment', 'blend-mode']) {
+      const key = 'background-' + name
+      backgroundLayers[key] = cs.getPropertyValue(key)
+      const authored = el.style.getPropertyValue(key)
+      if (authored) inline[key] = authored
+    }
+    if (el.style.backgroundImage) inline['background-image'] = el.style.backgroundImage
+  }
+  return { image, backgroundColor: cs.backgroundColor, backgroundImage, backgroundLayers }
 }
 
 export function inspect(selector: unknown): ElementInfo | null {
@@ -140,8 +170,7 @@ export function inspect(selector: unknown): ElementInfo | null {
     opacity: px(cs.opacity),
     visibility: cs.visibility,
     clipsContent: /^(hidden|clip)$/.test(cs.overflowX) && /^(hidden|clip)$/.test(cs.overflowY),
-    backgroundColor: cs.backgroundColor,
-    image: imageFill(el, cs),
+    ...background(el, cs, inline),
     /* rounded: the crisp-render zoom snaps hairlines to device pixels */
     borderWidths: [
       Math.round(Number(px(cs.borderTopWidth))),
@@ -176,19 +205,11 @@ export function rootFill(): FrameFill {
   const cs = getComputedStyle(el)
   const inline: Record<string, string> = {}
   const color = el.style.getPropertyValue('background-color')
-  // A token set through the shorthand (background: var(--surface)) leaves
-  // the longhand empty: it reads back pending substitution.
-  const shorthand = el.style.getPropertyValue('background').trim()
   if (color) inline['background-color'] = color
-  else if (/^var\(\s*--[\w-]+\s*\)$/.test(shorthand)) inline['background-color'] = shorthand
   return {
     selector: el === body ? 'body' : 'html',
-    backgroundColor: cs.backgroundColor,
-    image: imageFill(el, cs),
-    /* a gradient or layered image over the colour, which a colour edit replaces */
-    overlay: cs.backgroundImage !== 'none' && !imageFill(el, cs),
+    ...background(el, cs, inline),
     inline,
-    shorthand: !!shorthand,
     locked: isLocked(el),
   }
 }

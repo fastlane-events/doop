@@ -15,6 +15,7 @@ export const rail: Catalog['rail'] = {
   workspaceCanvases: 'Todos os canvases',
   workspacePeople: 'Pessoas',
   workspaceRules: 'Regras',
+  workspaceGroups: 'Grupos',
   workspaceFonts: 'Fontes',
   workspaceAgents: 'Agentes',
   workspaceLibraries: 'Bibliotecas',

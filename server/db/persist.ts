@@ -1,23 +1,83 @@
+import { awaited, swallow, stopRetryDelays, writeCounts, waitForWrites } from './writes/lifecycle.ts'
+import {
+  queueComponentWrite,
+  pendingComponentWrites,
+  componentWritePending,
+  componentCount,
+} from './writes/componentQueue.ts'
+import {
+  queueRowWrite,
+  pendingRowWrites,
+  inRowOrder,
+  rowCanvas,
+  hasRowWrites,
+  lostRowIds,
+  pendingRow,
+  markRowSaved,
+} from './writes/rowQueue.ts'
+import {
+  queueVersionWrite,
+  pendingVersionWrites,
+  versionCanvas,
+  versionCount,
+  hasVersionWrites,
+} from './writes/versionQueue.ts'
+import { createFrameQueue } from './writes/frameQueue.ts'
+export { writeFailureCounts } from './writes/lifecycle.ts'
+export { componentWritePending, pendingComponentWrites } from './writes/componentQueue.ts'
 import { parseCardScope } from '../../shared/cardScope.ts'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { nanoid } from 'nanoid'
-import { and, desc, eq, getTableColumns, inArray, lt, sql } from 'drizzle-orm'
-import { db } from './index.ts'
+import {
+  and,
+  desc,
+  eq,
+  getTableColumns,
+  inArray,
+  isNotNull,
+  isNull,
+  lt,
+  ne,
+  notExists,
+  notInArray,
+  sql,
+} from 'drizzle-orm'
+import type { PgTable } from 'drizzle-orm/pg-core'
+import { db, type Db } from './index.ts'
+import { pendingActorRevoke } from '../accessReads.ts'
+import {
+  actorCanvasOf,
+  destroyActorCanvas,
+  isActorCanvas,
+  loadActorFrameOneHtml,
+  noteActorCanvases,
+  openActorCanvas,
+  readActorFrames,
+  resumeActorCleanups as resumeActorDestroys,
+  seedActorCanvas,
+} from '../actorFrames.ts'
+import type { SeedResult } from '../../actors/actor.ts'
+import { noteCanvasSaved } from '../actorEditSettings.ts'
+import { componentRow, frameRow, revisionRows, tokenRow } from './contentRows.ts'
 import * as t from './schema.ts'
 import { extractAssetIds } from '../assets.ts'
-import { AGENT_ROLES, roleByAgentName } from '../../shared/agents.ts'
+import { AGENT_ROLES, isJobWorker, roleByAgentName } from '../../shared/agents.ts'
 import { isCommunityCategory, isGuidelineKind } from '../../shared/types.ts'
-import { storedLinkAccess } from '../../shared/canvasRole.ts'
+import { storedLinkAccess, type CanvasRole, type LinkAccess } from '../../shared/canvasRole.ts'
 import { MAX_COMPONENT_HISTORY } from '../../shared/components.ts'
 import type { ComponentDef, ComponentSnapshot, LibraryComponent } from '../../shared/components.ts'
 import type { DesignToken, TokenType } from '../../shared/designTokens.ts'
 import { parseRunnerPick } from '../../shared/agentRunner.ts'
 import { byStack } from '../../shared/frameStack.ts'
-import { unloadHtml } from '../frameHtml.ts'
+import { normalizeFrameFields } from '../../shared/frameFields.ts'
+import { htmlLoaded, unloadHtml } from '../frameHtml.ts'
 import { definitionSerial, restingHtml } from '../frameRest.ts'
-import { WorkBudgetError } from '../workBudget.ts'
+import { chargeWorkerWork, WorkBudgetError } from '../workBudget.ts'
+import { DOOP_ATTR } from '../../shared/doopAttrs.ts'
+import { frameThread, WORKER_THRESHOLD } from '../frameThread.ts'
+import type compactFrame from '../compactFrameWorker.ts'
 import type {
   ActivityItem,
   ActorKind,
@@ -31,7 +91,6 @@ import type {
   GuidelineDoc,
   InheritedScope,
   MemoryProposal,
-  MemoryReference,
   RepoCardKind,
   RepoCardPayload,
   TaskFeedback,
@@ -43,38 +102,16 @@ import type {
  * Nothing on the live path (presence, cursors, reveal ticks) awaits the DB.
  */
 
-/* writes in flight and how many failed, for drain() */
-const inFlight = new Set<Promise<unknown>>()
-let failedWrites = 0
-
-function swallow(p: Promise<unknown>) {
-  const write: Promise<unknown> = p
-    .catch((err) => {
-      failedWrites++
-      console.error('[db] write failed', err)
-    })
-    .finally(() => inFlight.delete(write))
-  inFlight.add(write)
-}
-
-/** Wait until every write issued so far has landed; resolves to how many
- *  writes have failed. For one-shot processes (scripts/set-guideline.ts)
- *  that must not exit mid-write — the server itself never waits. */
-export async function drain(): Promise<number> {
-  while (inFlight.size) await Promise.all([...inFlight])
-  return failedWrites
-}
-
 /* Frames at rest (server/frameRest.ts): the HTML of a frame's row, and of a version of it,
    holds each component instance as a reference, rendered from its component when the frame
    is read. What a frame is stored as depends on its canvas's components, which the store
-   holds: the server hands them over (server/index.ts). Without that (a script, a test of
+   holds: the server hands them over (server/wiring.ts). Without that (a script, a test of
    this file alone) HTML is stored as given. */
 let componentsOf: ((canvasId: string) => readonly ComponentDef[] | undefined) | undefined
 
 /** Store frames at rest as references into these components: `components(canvasId)` is
  *  what the canvas has now, undefined for a canvas whose frames are stored as given (one
- *  on an actor, one the store does not hold). */
+ *  the store does not hold, compact storage switched off). */
 export function restFramesThrough(components: (canvasId: string) => readonly ComponentDef[] | undefined) {
   componentsOf = components
 }
@@ -85,6 +122,12 @@ export function restFramesThrough(components: (canvasId: string) => readonly Com
 const storedDefs = new WeakSet<ComponentDef>()
 
 const isStored = (def: ComponentDef) => storedDefs.has(def)
+
+/** What "stored" means for a canvas's definitions. An actor canvas, whose components live in its
+ *  actor alone (server/actorContent.ts), holds in memory only what its actor committed or keeps:
+ *  every one is stored. */
+const storedFor = (canvasId: string) => (isActorCanvas(canvasId) ? heldByActor : isStored)
+const heldByActor = () => true
 
 /* What a frame's HTML was last stored as, by a hash of that HTML and the state of its canvas's
    definitions: a write that changed no HTML (a move, a rename, a sign-off, a version of the
@@ -102,82 +145,340 @@ function restingKey(
   return createHash('sha1').update(`${canvasId}\u0000${state}\u0000${html}`).digest('base64')
 }
 
+const compact = frameThread<Parameters<typeof compactFrame>[0], ReturnType<typeof compactFrame>>(
+  new URL('../compactFrameWorker.ts', import.meta.url),
+)
+// Compaction is optional. Don't let a burst of saves queue unbounded copies or delay durability.
+const MAX_COMPACT_PENDING = 4
+let compactPending = 0
+
+function keepResting(key: string, resting: string) {
+  keptResting.set(key, resting)
+  if (keptResting.size > MAX_KEPT_RESTING) keptResting.delete(keptResting.keys().next().value ?? '')
+  return resting
+}
+
+function compactFailed(canvasId: string, html: string, error: unknown) {
+  if (!(error instanceof WorkBudgetError)) console.error('[db] a frame could not be made compact', canvasId, error)
+  return html
+}
+
 /** A frame's HTML as its row keeps it. Never fails a save: out of budget, or anything the
  *  engine trips over, the rendered HTML is stored, which is always a form a read accepts. */
-function atRest(canvasId: string, html: string, defs = componentsOf?.(canvasId), stored = isStored): string {
+function atRest(canvasId: string, html: string, allowWorker = true): string | Promise<string> {
+  const defs = componentsOf?.(canvasId)
   if (!defs || !html) return html
+  const stored = storedFor(canvasId)
   try {
     const key = restingKey(canvasId, html, defs, stored)
     const kept = keptResting.get(key)
     if (kept !== undefined) return kept
-    const resting = restingHtml(html, defs, { stored })
-    keptResting.set(key, resting)
-    if (keptResting.size > MAX_KEPT_RESTING) keptResting.delete(keptResting.keys().next().value ?? '')
-    return resting
+    if (
+      allowWorker &&
+      !isActorCanvas(canvasId) &&
+      html.length >= WORKER_THRESHOLD &&
+      html.includes(DOOP_ATTR.instance)
+    ) {
+      if (compactPending >= MAX_COMPACT_PENDING) return html
+      const input = { canvasId, html, defs: [...defs], storedIds: defs.filter(stored).map((def) => def.id) }
+      compactPending++
+      return compact(input)
+        .then((reply) => {
+          chargeWorkerWork(reply)
+          if (!reply.ok) {
+            if (reply.reason) return html
+            throw new Error(reply.message)
+          }
+          const current = componentsOf?.(canvasId)
+          if (!current || restingKey(canvasId, html, current, stored) !== key) return html
+          return keepResting(key, reply.output)
+        })
+        .catch((error: unknown) => compactFailed(canvasId, html, error))
+        .finally(() => {
+          compactPending--
+        })
+    }
+    return keepResting(key, restingHtml(html, defs, { stored }))
   } catch (error) {
-    if (!(error instanceof WorkBudgetError)) console.error('[db] a frame could not be made compact', canvasId, error)
-    return html
+    return compactFailed(canvasId, html, error)
   }
 }
 
-/** every mutable canvas column, so insert and upsert can't drift apart */
+/** every mutable canvas column but the access and listing ones, so insert and upsert can't drift apart */
 function canvasColumns(c: Canvas) {
   return {
     name: c.name,
     pages: c.pages ?? null,
     guides: c.guides?.length ? c.guides : null,
+    printColors: c.printColors?.length ? c.printColors : null,
     tokenThemes: c.tokenThemes?.length ? c.tokenThemes : null,
-    ownerId: c.ownerId ?? null,
-    linkAccess: storedLinkAccess(c.linkAccess) ?? null,
-    publishedAt: c.publishedAt ?? null,
-    description: c.description ?? null,
-    category: c.category ?? null,
+    decisionCaptureEnabled: c.decisionCaptureEnabled ?? true,
     copyCount: c.copyCount ?? 0,
-    workspaceId: c.workspaceId ?? null,
+    thumbnailFrameId: c.thumbnailFrameId ?? null,
+    previewFrameId: c.previewFrameId ?? null,
     updatedAt: c.updatedAt,
   }
 }
 
+/** Who may open the canvas: written when the row is made and when one of them changes
+ *  (`writeCanvasAccess`), never by a content save, so a change made in the database is not put
+ *  back by the next edit. */
+function accessColumns(c: Canvas) {
+  return {
+    ownerId: c.ownerId ?? null,
+    linkAccess: storedLinkAccess(c.linkAccess) ?? null,
+    workspaceId: c.workspaceId ?? null,
+    folderId: c.folderId ?? null,
+  }
+}
+
+/** Its Community listing: written when the row is made and when the listing changes
+ *  (`writeCanvasListing`, `writeCanvasAccess`), never by a content save, like the access columns. */
+function listingColumns(c: Canvas) {
+  return {
+    publishedAt: c.publishedAt ?? null,
+    description: c.description ?? null,
+    category: c.category ?? null,
+  }
+}
+
+/** Where a canvas's frames live is set once, when its row is made: a later save never writes
+ *  it back, so `bun run flags move-back` sticks even while a server that still has the canvas
+ *  on its actor keeps saving it. */
+function insertColumns(c: Canvas) {
+  return {
+    id: c.id,
+    ...canvasColumns(c),
+    ...listingColumns(c),
+    ...accessColumns(c),
+    frameStore: c.frameStore ?? null,
+    createdAt: c.createdAt,
+  }
+}
+
+/** canvas-actors: a browser's edit there runs with its pages and fonts (server/actorEditSettings.ts) */
+export function noteActorSettings(c: Canvas) {
+  if (isActorCanvas(c.id))
+    noteCanvasSaved(
+      c.id,
+      JSON.stringify([c.workspaceId ?? null, c.ownerId ?? null, (c.pages ?? []).map((page) => page.id)]),
+    )
+}
+
+/** The canvas's content columns; its row is made with every column the first time. */
 export function saveCanvas(c: Canvas) {
-  swallow(
-    db
-      .insert(t.canvases)
-      .values({ id: c.id, ...canvasColumns(c), createdAt: c.createdAt })
-      .onConflictDoUpdate({ target: t.canvases.id, set: canvasColumns(c) }),
+  noteActorSettings(c)
+  /* the row as committed now: a later operation may change the canvas and be undone before a
+     queued or retried write runs */
+  const row = insertColumns(c)
+  const set = canvasColumns(c)
+  queueRowWrite(t.canvases, c.id, c.id, () =>
+    db.insert(t.canvases).values(row).onConflictDoUpdate({ target: t.canvases.id, set }),
   )
 }
 
+/** A change of who may open a canvas: the columns named, as they are to be. */
+export interface CanvasAccessChange {
+  ownerId?: string
+  linkAccess?: LinkAccess
+  workspaceId?: string | null
+  folderId?: string | null
+  /** take it out of the Community gallery too */
+  unlist?: true
+}
+
+/** Write a change of the canvas's access (its owner, share link, workspace or folder) now, and
+ *  only the columns it names: awaited by the store before memory changes (server/accessReads.ts
+ *  `accessWrite`). A canvas with no row fails, so the change is refused rather than lost.
+ *
+ *  The workspace the canvas ends up in is read under a share lock, so a change of its link-sharing
+ *  policy (server/workspaces.ts) waits for this write or this one for it: a link is never opened in
+ *  a workspace that has stopped sharing (that fails), and a canvas moved into one loses its open
+ *  link (`linkClosed`) and its gallery listing (`unlisted`) in the same write. */
+export async function writeCanvasAccess(
+  canvasId: string,
+  change: CanvasAccessChange,
+): Promise<{ linkClosed: boolean; unlisted: boolean; token: string | null }> {
+  return db.transaction(async (tx) => {
+    /* rows are locked workspace, folder, canvas: the order a workspace's sharing policy takes
+       its row and its canvases' in (server/workspaces.ts `setLinkSharing`), so the two never
+       wait on each other. Which workspace is read first, without a lock */
+    const [filed] = await tx
+      .select({ workspaceId: t.canvases.workspaceId })
+      .from(t.canvases)
+      .where(eq(t.canvases.id, canvasId))
+    if (!filed) throw new Error(`canvas ${canvasId} has no row`)
+    const workspaceId = change.workspaceId !== undefined ? change.workspaceId : filed.workspaceId
+    const [workspace] = workspaceId
+      ? await tx
+          .select({ linkSharing: t.workspaces.linkSharing })
+          .from(t.workspaces)
+          .where(eq(t.workspaces.id, workspaceId))
+          .for('share')
+      : []
+    /* a folder it is filed in is held too: one deleted meanwhile takes no canvas
+       (server/folders.ts `deleteFolder` takes the same row) */
+    if (change.folderId) await holdFolder(tx, change.folderId)
+    const [row] = await tx
+      .select({ workspaceId: t.canvases.workspaceId, linkAccess: t.canvases.linkAccess })
+      .from(t.canvases)
+      .where(eq(t.canvases.id, canvasId))
+      .for('update')
+    if (!row) throw new Error(`canvas ${canvasId} has no row`)
+    /* moved between the two reads: the policy read above is another workspace's */
+    if (change.workspaceId === undefined && row.workspaceId !== filed.workspaceId)
+      throw new Error(`canvas ${canvasId} changed workspace while its access was written`)
+    const { linkAccess, unlist, ...rest } = change
+    const stored = linkAccess !== undefined ? (storedLinkAccess(linkAccess) ?? null) : row.linkAccess
+    const closed = workspace?.linkSharing === 'off'
+    if (closed && linkAccess !== undefined && stored) throw new Error(`workspace ${workspaceId} does not share links`)
+    const linkClosed = closed && !!stored
+    const set = {
+      ...rest,
+      pendingActorRevoke: pendingActorRevoke(),
+      ...(linkAccess !== undefined || linkClosed ? { linkAccess: linkClosed ? null : stored } : {}),
+      ...(unlist || closed ? { publishedAt: null, description: null, category: null } : {}),
+    }
+    const [updated] = await tx
+      .update(t.canvases)
+      .set(set)
+      .where(eq(t.canvases.id, canvasId))
+      .returning({ token: t.canvases.pendingActorRevoke })
+    return { linkClosed, unlisted: !!unlist || closed, token: updated!.token }
+  })
+}
+
+/** Give an unowned canvas its owner, now, only while its row has none: false when another claim
+ *  (or a change made in the database) got there first. */
+export async function claimCanvasRow(canvasId: string, ownerId: string): Promise<boolean> {
+  const rows = await db
+    .update(t.canvases)
+    .set({ ownerId })
+    .where(and(eq(t.canvases.id, canvasId), isNull(t.canvases.ownerId)))
+    .returning({ id: t.canvases.id })
+  return rows.length > 0
+}
+
+/** Make a new canvas's row now, with every column: awaited before the canvas is handed out, so
+ *  every canvas a request can see has a row to decide its access from. */
+export function insertCanvas(c: Canvas): Promise<unknown> {
+  noteActorSettings(c)
+  const row = insertColumns(c)
+  return awaited(inRowOrder(t.canvases, c.id, c.id, () => insertCanvasRow(row)))
+}
+
+/* a canvas made in a folder holds the folder's row as a move into it does (`writeCanvasAccess`),
+   so one deleted since the request checked it takes no canvas */
+function insertCanvasRow(row: ReturnType<typeof insertColumns>): Promise<unknown> {
+  const { folderId } = row
+  if (!folderId) return db.insert(t.canvases).values(row)
+  return db.transaction(async (tx) => {
+    await holdFolder(tx, folderId)
+    await tx.insert(t.canvases).values(row)
+  })
+}
+
+/** Hold a folder's row for the transaction, so it is not deleted under a canvas being filed in it
+ *  (server/folders.ts `deleteFolder` takes the same row); one already gone fails the write. */
+async function holdFolder(tx: Pick<Db, 'select'>, folderId: string): Promise<void> {
+  const [folder] = await tx.select({ id: t.folders.id }).from(t.folders).where(eq(t.folders.id, folderId)).for('share')
+  if (!folder) throw new Error(`folder ${folderId} is gone`)
+}
+
+/** List a canvas in the Community gallery or describe it again (keeping its first listing date),
+ *  or take it out (null), now: the listing columns only, awaited by the store before memory
+ *  changes (server/accessReads.ts `accessWrite`). Returns when it was first listed. A canvas with
+ *  no row fails. A listing in a workspace that has stopped sharing beyond the team fails too: the
+ *  workspace's policy is read under a share lock taken before the canvas's row lock, the order
+ *  closing a workspace's sharing takes them in (server/workspaces.ts `setLinkSharing`), so the two
+ *  wait for each other rather than deadlock; a canvas moved meanwhile fails. */
+export async function writeCanvasListing(
+  canvasId: string,
+  listing: { description: string | null; category: string } | null,
+): Promise<number | null> {
+  return db.transaction(async (tx) => {
+    const [filed] = await tx
+      .select({ workspaceId: t.canvases.workspaceId })
+      .from(t.canvases)
+      .where(eq(t.canvases.id, canvasId))
+    if (!filed) throw new Error(`canvas ${canvasId} has no row`)
+    if (listing && filed.workspaceId) {
+      const [workspace] = await tx
+        .select({ linkSharing: t.workspaces.linkSharing })
+        .from(t.workspaces)
+        .where(eq(t.workspaces.id, filed.workspaceId))
+        .for('share')
+      if (workspace?.linkSharing === 'off')
+        throw new Error(`workspace ${filed.workspaceId} does not share beyond the team`)
+    }
+    const [row] = await tx
+      .select({ workspaceId: t.canvases.workspaceId, publishedAt: t.canvases.publishedAt })
+      .from(t.canvases)
+      .where(eq(t.canvases.id, canvasId))
+      .for('update')
+    if (!row) throw new Error(`canvas ${canvasId} has no row`)
+    if (listing && row.workspaceId !== filed.workspaceId) throw new Error(`canvas ${canvasId} moved while listed`)
+    const publishedAt = listing ? (row.publishedAt ?? Date.now()) : null
+    await tx
+      .update(t.canvases)
+      .set({ publishedAt, description: listing?.description ?? null, category: listing?.category ?? null })
+      .where(eq(t.canvases.id, canvasId))
+    return publishedAt
+  })
+}
+
+/** Delete a canvas's row and its invites now, after the row's queued saves: what deleting a canvas
+ *  awaits before it answers, so nobody keeps access to it. The rest of what it held goes with
+ *  `deleteCanvas`. */
+export async function deleteCanvasRow(canvasId: string): Promise<void> {
+  await pendingRowWrites(canvasId, t.canvases)
+  await db.transaction(async (tx) => {
+    await tx.delete(t.canvasMembers).where(eq(t.canvasMembers.canvasId, canvasId))
+    await tx.delete(t.canvases).where(eq(t.canvases.id, canvasId))
+  })
+}
+
 /** Persist a newly duplicated canvas as one unit. Unlike ordinary live edits,
- * duplication must not report success until every copied row is durable. */
-export async function saveCanvasCopy(c: Canvas): Promise<void> {
+ * duplication must not report success until every copied row is durable. A copy on an actor
+ * answers what its actor's seed did (the revision it left). */
+export function saveCanvasCopy(c: Canvas): Promise<SeedResult | undefined> {
+  return awaited(copyCanvas(c))
+}
+
+async function copyCanvas(c: Canvas): Promise<SeedResult | undefined> {
+  if (c.frameStore !== 'actor') {
+    await writeCanvasCopy(c)
+    return undefined
+  }
+  /* canvas-actors: the copy's actor is filled first, frames, components, tokens and themes,
+     and written by the actor from then on (server/actorFrames.ts). A failure of either step
+     destroys it again, unless the actor refused the seed, which wrote nothing */
+  const seeded = await seedActorCanvas(c).catch((error: unknown) => {
+    destroyActorCanvas(c.id)
+    throw error
+  })
+  if (seeded.refused) throw new Error(`canvas ${c.id}'s actor already holds a canvas: the copy was not made`)
+  try {
+    await writeCanvasCopy(c)
+  } catch (error) {
+    destroyActorCanvas(c.id)
+    throw error
+  }
+  return seeded
+}
+
+async function writeCanvasCopy(c: Canvas): Promise<void> {
   /* a copy's frames are stored as they are in memory, written out: making every frame of a
      canvas compact in one turn is the whole-canvas work this server never does at once
      (2026-11-11). Each goes compact on its own first write; a read takes either form */
   await db.transaction(async (tx) => {
-    await tx.insert(t.canvases).values({ id: c.id, ...canvasColumns(c), createdAt: c.createdAt })
+    if (c.folderId) await holdFolder(tx, c.folderId)
+    await tx.insert(t.canvases).values(insertColumns(c))
 
     if (c.frames.length) {
-      await tx.insert(t.frames).values(
-        c.frames.map((frame) => ({
-          id: frame.id,
-          canvasId: frame.canvasId,
-          pageId: frame.pageId ?? null,
-          name: frame.name,
-          x: frame.x,
-          y: frame.y,
-          width: frame.width,
-          height: frame.height,
-          html: frame.html,
-          createdAt: frame.createdAt,
-          updatedAt: frame.updatedAt,
-          updatedBy: frame.updatedBy,
-          demo: frame.demo ?? null,
-          hidden: frame.hidden ?? null,
-          locked: frame.locked ?? null,
-          z: frame.z ?? null,
-          rotation: frame.rotation ?? null,
-        })),
-      )
+      /* a copy on an actor keeps its frames' HTML there: its rows carry none */
+      const onActor = c.frameStore === 'actor'
+      await tx.insert(t.frames).values(c.frames.map((frame) => frameRow(frame, onActor ? '' : frame.html)))
     }
 
     if (c.guidelines?.length) {
@@ -196,7 +497,9 @@ export async function saveCanvasCopy(c: Canvas): Promise<void> {
       )
     }
 
-    if (c.components?.length) {
+    /* a copy on an actor keeps its components and tokens there alone */
+    const content = c.frameStore !== 'actor'
+    if (content && c.components?.length) {
       await tx.insert(t.components).values(c.components.map((def) => componentRow(c.id, def)))
       const revisions = c.components.flatMap((def) => revisionRows(c.id, def.id, def.history))
       for (let at = 0; at < revisions.length; at += REVISION_INSERT_BATCH) {
@@ -206,24 +509,8 @@ export async function saveCanvasCopy(c: Canvas): Promise<void> {
           .onConflictDoNothing()
       }
     }
-    if (c.tokens?.length) {
+    if (content && c.tokens?.length) {
       await tx.insert(t.designTokens).values(c.tokens.map((token) => tokenRow(c.id, token)))
-    }
-
-    if (c.references?.length) {
-      await tx.insert(t.memoryReferences).values(
-        c.references.map((ref) => ({
-          id: ref.id,
-          canvasId: c.id,
-          frameId: ref.frameId,
-          title: ref.title,
-          html: ref.html,
-          width: ref.width,
-          height: ref.height,
-          pinnedBy: ref.pinnedBy,
-          pinnedAt: ref.pinnedAt,
-        })),
-      )
     }
 
     const refs = c.frames.flatMap((frame) =>
@@ -231,132 +518,102 @@ export async function saveCanvasCopy(c: Canvas): Promise<void> {
     )
     if (refs.length) await tx.insert(t.assetRefs).values(refs)
   })
+  if (c.frameStore === 'actor') return
   for (const def of c.components ?? []) {
     noteRevisionsFiled(c.id, def.id, def.history)
     storedDefs.add(def)
   }
 }
 
-export function saveMember(canvasId: string, userId: string, addedBy: string, addedAt: number) {
-  swallow(db.insert(t.canvasMembers).values({ canvasId, userId, addedBy, addedAt }).onConflictDoNothing())
+/** An invite's role: null stands for edit. */
+function storedMemberRole(role: CanvasRole): string | null {
+  return role === 'edit' ? null : role
 }
 
-export function deleteMember(canvasId: string, userId: string) {
-  swallow(
-    db.delete(t.canvasMembers).where(and(eq(t.canvasMembers.canvasId, canvasId), eq(t.canvasMembers.userId, userId))),
-  )
+/* An invite is written now, and the store awaits it before memory changes, like every access
+   change (server/accessReads.ts `accessWrite`). */
+
+export async function saveMember(
+  canvasId: string,
+  userId: string,
+  addedBy: string,
+  addedAt: number,
+  role: CanvasRole,
+): Promise<void> {
+  await db
+    .insert(t.canvasMembers)
+    .values({ canvasId, userId, role: storedMemberRole(role), addedBy, addedAt })
+    .onConflictDoNothing()
 }
 
-function componentRow(canvasId: string, def: ComponentDef) {
-  return {
-    canvasId,
-    id: def.id,
-    name: def.name,
-    description: def.description,
-    template: def.template,
-    css: def.css,
-    rawCss: def.rawCss,
-    head: def.head,
-    props: def.props,
-    slots: def.slots,
-    rev: def.rev,
-    renderRev: def.renderRev ?? null,
-    mainFrameId: def.mainFrameId,
-    code: def.code ?? null,
-    source: def.source ?? null,
-    status: def.status ?? ('active' as const),
-    deletedAt: def.deletedAt ?? null,
-    deletedBy: def.deletedBy ?? null,
-    createdAt: def.createdAt,
-    updatedAt: def.updatedAt,
-    updatedBy: def.updatedBy,
-  }
+export async function saveMemberRole(canvasId: string, userId: string, role: CanvasRole): Promise<void> {
+  await db
+    .update(t.canvasMembers)
+    .set({ role: storedMemberRole(role) })
+    .where(and(eq(t.canvasMembers.canvasId, canvasId), eq(t.canvasMembers.userId, userId)))
 }
 
-/*
- * Writes to one component row go one at a time, and only the latest state waits: a create
- * saves a blank definition and then the filled one, and on a pooled connection two
- * fire-and-forget upserts land in either order. The blank one landing last left a hollow
- * row that the next boot loaded as the component (2026-11-11: 236 definitions, 7%). A write
- * that fails is retried while nothing newer waits, and logged when it gives up.
- */
-interface RowQueue {
-  next: (() => Promise<unknown>) | undefined
-  drained: Promise<void>
+export async function deleteMember(canvasId: string, userId: string): Promise<void> {
+  await db
+    .delete(t.canvasMembers)
+    .where(and(eq(t.canvasMembers.canvasId, canvasId), eq(t.canvasMembers.userId, userId)))
 }
 
-const componentWrites = new Map<string, RowQueue>()
-
-/** How long to wait before each retry of a failed component write. */
-export const COMPONENT_WRITE_RETRIES_MS = [500, 5_000, 30_000]
-
-/* a retry waiting out its delay: shutdown cuts the wait short, so the write gets its last try */
-const retryWaits = new Set<() => void>()
-let draining = false
-
-const pause = (ms: number) =>
-  draining
-    ? Promise.resolve()
-    : new Promise<void>((resolve) => {
-        const wake = () => {
-          clearTimeout(timer)
-          retryWaits.delete(wake)
-          resolve()
-        }
-        const timer = setTimeout(wake, ms)
-        retryWaits.add(wake)
-      })
-
-function queueComponentWrite(canvasId: string, id: string, write: () => Promise<unknown>) {
-  const key = `${canvasId}\0${id}`
-  const queued = componentWrites.get(key)
-  if (queued) {
-    queued.next = write
-    return
-  }
-  const queue: RowQueue = { next: write, drained: Promise.resolve() }
-  componentWrites.set(key, queue)
-  queue.drained = drainComponentWrites(key, queue)
+/** Account deletion: the canvases only this person can reach, as the rows say: they own it, it is
+ *  in no workspace and nobody else is invited. */
+export async function readCanvasesOnlyFor(userId: string): Promise<string[]> {
+  const othersInvited = db
+    .select({ canvasId: t.canvasMembers.canvasId })
+    .from(t.canvasMembers)
+    .where(and(eq(t.canvasMembers.canvasId, t.canvases.id), ne(t.canvasMembers.userId, userId)))
+  const rows = await db
+    .select({ id: t.canvases.id })
+    .from(t.canvases)
+    .where(and(eq(t.canvases.ownerId, userId), isNull(t.canvases.workspaceId), notExists(othersInvited)))
+  return rows.map((row) => row.id)
 }
 
-async function drainComponentWrites(key: string, queue: RowQueue) {
-  try {
-    for (let write = queue.next; write; write = queue.next) {
-      queue.next = undefined
-      await writeWithRetries(key, write, queue)
-    }
-  } finally {
-    componentWrites.delete(key)
-  }
+/** Account deletion: delete the canvas's row and invites, only while it is still theirs alone (as
+ *  `readCanvasesOnlyFor` found it): a move into a workspace or an invite made meanwhile keeps it.
+ *  Undefined when it kept it; `onActor` when the row kept its frames or content on its actor, whose
+ *  cleanup is noted in the same transaction (finished by `deleteCanvas`, or by the next boot). */
+export async function deleteCanvasRowOnlyFor(
+  canvasId: string,
+  userId: string,
+): Promise<{ onActor: boolean } | undefined> {
+  await pendingRowWrites(canvasId, t.canvases)
+  return db.transaction(async (tx) => {
+    const othersInvited = tx
+      .select({ canvasId: t.canvasMembers.canvasId })
+      .from(t.canvasMembers)
+      .where(and(eq(t.canvasMembers.canvasId, t.canvases.id), ne(t.canvasMembers.userId, userId)))
+    const deleted = await tx
+      .delete(t.canvases)
+      .where(
+        and(
+          eq(t.canvases.id, canvasId),
+          eq(t.canvases.ownerId, userId),
+          isNull(t.canvases.workspaceId),
+          notExists(othersInvited),
+        ),
+      )
+      .returning({ frameStore: t.canvases.frameStore })
+    const [row] = deleted
+    if (!row) return undefined
+    await tx.delete(t.canvasMembers).where(eq(t.canvasMembers.canvasId, canvasId))
+    const onActor = row.frameStore === 'actor'
+    if (onActor) await tx.insert(t.actorCleanups).values({ canvasId, createdAt: Date.now() }).onConflictDoNothing()
+    return { onActor }
+  })
 }
 
-async function writeWithRetries(key: string, write: () => Promise<unknown>, queue: RowQueue) {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      await write()
-      return
-    } catch (error) {
-      /* a newer state is waiting: it replaces this one, so this one need not land */
-      if (queue.next) return
-      const wait = COMPONENT_WRITE_RETRIES_MS[attempt]
-      if (wait === undefined) {
-        console.error(`[db] component write failed for good: ${key.replace('\0', '/')}`, error)
-        return
-      }
-      console.error(`[db] component write failed, retrying in ${wait}ms: ${key.replace('\0', '/')}`, error)
-      await pause(wait)
-      if (queue.next) return
-    }
-  }
-}
-
-/** Every queued component write, settled: what a canvas delete waits for (so a queued save
- *  cannot put a row back afterwards), and what a test awaits. */
-export function pendingComponentWrites(canvasId?: string): Promise<unknown> {
-  const prefix = canvasId === undefined ? '' : `${canvasId}\0`
-  return Promise.allSettled(
-    [...componentWrites].filter(([key]) => key.startsWith(prefix)).map(([, queue]) => queue.drained),
-  )
+/** Account deletion: take the person off every canvas they are invited to. Returns those canvases. */
+export async function deleteMemberships(userId: string): Promise<string[]> {
+  const rows = await db
+    .delete(t.canvasMembers)
+    .where(eq(t.canvasMembers.userId, userId))
+    .returning({ canvasId: t.canvasMembers.canvasId })
+  return rows.map((row) => row.canvasId)
 }
 
 /*
@@ -364,8 +621,15 @@ export function pendingComponentWrites(canvasId?: string): Promise<unknown> {
  * save sends the small `components` row and only the revisions not yet filed, where the
  * row used to carry all twenty and was rewritten whole on every change (2026-11: 1 GB of
  * table for 135 MB of content). `revisionsFiled` is the newest revision of each component
- * known to be a row (what boot loaded, then every write that landed); the inserts are
- * ON CONFLICT DO NOTHING besides, so a revision is never written over.
+ * known to be a row (what was read when its canvas's revisions were loaded, then every write
+ * that landed); the inserts are ON CONFLICT DO NOTHING besides, so a revision is never
+ * written over.
+ *
+ * Revisions are read per canvas when something needs them (`readComponentRevisions`, through
+ * `store.loadRevisions`), not at boot. Until a canvas's are read, memory's history of its
+ * components holds only what was added since, and the store says so (`historyWhole` false): a
+ * save then files what it carries and nothing else. It neither prunes the older rows nor drops
+ * them for a definition made again under its id, both of which judge by a whole history.
  */
 const revisionsFiled = new Map<string, number>()
 
@@ -374,47 +638,78 @@ const REVISION_INSERT_BATCH = 500
 
 const componentKey = (canvasId: string, id: string) => `${canvasId}\0${id}`
 
-function revisionRows(canvasId: string, componentId: string, history: readonly ComponentSnapshot[]) {
-  return history.map((entry) => ({
-    canvasId,
-    componentId,
-    rev: entry.rev,
-    renderRev: entry.renderRev ?? null,
-    template: entry.template,
-    rawCss: entry.rawCss,
-    head: entry.head,
-    props: entry.props,
-    savedAt: entry.savedAt,
-    savedBy: entry.savedBy,
-  }))
-}
-
 function noteRevisionsFiled(canvasId: string, id: string, history: readonly ComponentSnapshot[]) {
   const newest = history.at(-1)
   if (newest) revisionsFiled.set(componentKey(canvasId, id), newest.rev)
   else revisionsFiled.delete(componentKey(canvasId, id))
 }
 
+export function forgetRevisionsFiled(canvasId: string) {
+  const prefix = componentKey(canvasId, '')
+  for (const key of revisionsFiled.keys()) if (key.startsWith(prefix)) revisionsFiled.delete(key)
+}
+
+/** A canvas's component revisions as the table keeps them: component id -> its revisions,
+ *  oldest first, the newest `MAX_COMPONENT_HISTORY` of each. */
+export async function readComponentRevisions(canvasId: string): Promise<Map<string, ComponentSnapshot[]>> {
+  const rows = await db
+    .select()
+    .from(t.componentRevisions)
+    .where(eq(t.componentRevisions.canvasId, canvasId))
+    .orderBy(t.componentRevisions.rev)
+  const histories = new Map<string, ComponentSnapshot[]>()
+  for (const { canvasId: _canvasId, componentId, renderRev, ...kept } of rows) {
+    const entry: ComponentSnapshot = renderRev == null ? kept : { ...kept, renderRev }
+    const history = histories.get(componentId)
+    if (history) history.push(entry)
+    else histories.set(componentId, [entry])
+  }
+  forgetRevisionsFiled(canvasId)
+  for (const [id, history] of histories) {
+    const kept = history.slice(-MAX_COMPONENT_HISTORY)
+    histories.set(id, kept)
+    noteRevisionsFiled(canvasId, id, kept)
+  }
+  return histories
+}
+
 const ofComponent = (canvasId: string, id: string) =>
   and(eq(t.componentRevisions.canvasId, canvasId), eq(t.componentRevisions.componentId, id))
 
-export function saveComponent(canvasId: string, def: ComponentDef) {
+/** `historyWhole`: the definition's history holds every revision the table keeps (its canvas's
+ *  revisions were read, or it has none); false files what it carries and leaves the rest. */
+export function saveComponent(canvasId: string, def: ComponentDef, historyWhole: boolean) {
+  /* canvas-actors: its actor alone keeps what its frames are rendered from (server/actorContent.ts) */
+  if (isActorCanvas(canvasId)) return
   const row = componentRow(canvasId, def)
   const { canvasId: _canvasId, id: _id, createdAt: _createdAt, ...set } = row
   const { history } = def
   const key = componentKey(canvasId, def.id)
   /* inside the row's queue, so revisions are filed in the order their saves were made */
   queueComponentWrite(canvasId, def.id, async () => {
-    const filed = revisionsFiled.get(key)
-    /* at or behind a revision already filed: this is not the definition those rows were
-       kept for (one made again under its id), so they go rather than answer for it */
-    const restarted = filed !== undefined && def.rev <= filed
-    const added = restarted || filed === undefined ? history : history.filter((entry) => entry.rev > filed)
     const upsert = (on: Pick<typeof db, 'insert'>) =>
       on
         .insert(t.components)
         .values(row)
         .onConflictDoUpdate({ target: [t.components.canvasId, t.components.id], set })
+    if (!historyWhole) {
+      /* the canvas's revisions are not in memory: what this history added is filed, the rest left as it is */
+      await db.transaction(async (tx) => {
+        await upsert(tx)
+        if (history.length)
+          await tx
+            .insert(t.componentRevisions)
+            .values(revisionRows(canvasId, def.id, history))
+            .onConflictDoNothing()
+      })
+      storedDefs.add(def)
+      return
+    }
+    const filed = revisionsFiled.get(key)
+    /* at or behind a revision already filed: this is not the definition those rows were
+       kept for (one made again under its id), so they go rather than answer for it */
+    const restarted = filed !== undefined && def.rev <= filed
+    const added = restarted || filed === undefined ? history : history.filter((entry) => entry.rev > filed)
     if (!added.length && !restarted) {
       await upsert(db)
       storedDefs.add(def)
@@ -440,6 +735,7 @@ export function saveComponent(canvasId: string, def: ComponentDef) {
 }
 
 export function deleteComponent(canvasId: string, id: string) {
+  if (isActorCanvas(canvasId)) return
   queueComponentWrite(canvasId, id, async () => {
     await db.transaction(async (tx) => {
       await tx.delete(t.components).where(and(eq(t.components.canvasId, canvasId), eq(t.components.id, id)))
@@ -452,7 +748,7 @@ export function deleteComponent(canvasId: string, id: string) {
 export function saveLibraryComponent(snapshot: LibraryComponent) {
   const row = { ...snapshot, code: snapshot.code ?? null, nested: snapshot.nested ?? null }
   const { canvasId: _canvasId, id: _id, ...set } = row
-  swallow(
+  queueRowWrite(t.libraryComponents, `${row.canvasId}\0${row.id}`, row.canvasId, () =>
     db
       .insert(t.libraryComponents)
       .values(row)
@@ -461,7 +757,7 @@ export function saveLibraryComponent(snapshot: LibraryComponent) {
 }
 
 export function deleteLibraryComponent(canvasId: string, id: string) {
-  swallow(
+  queueRowWrite(t.libraryComponents, `${canvasId}\0${id}`, canvasId, () =>
     db
       .delete(t.libraryComponents)
       .where(and(eq(t.libraryComponents.canvasId, canvasId), eq(t.libraryComponents.id, id))),
@@ -485,7 +781,7 @@ export function saveGuideline(canvasId: string, doc: GuidelineDoc) {
     x: doc.x ?? null,
     y: doc.y ?? null,
   }
-  swallow(
+  queueRowWrite(t.guidelines, `${canvasId}\0${doc.name}`, canvasId, () =>
     db
       .insert(t.guidelines)
       .values(row)
@@ -505,43 +801,19 @@ export function saveGuideline(canvasId: string, doc: GuidelineDoc) {
 }
 
 export function deleteGuideline(canvasId: string, name: string) {
-  swallow(db.delete(t.guidelines).where(and(eq(t.guidelines.canvasId, canvasId), eq(t.guidelines.name, name))))
+  queueRowWrite(t.guidelines, `${canvasId}\0${name}`, canvasId, () =>
+    db.delete(t.guidelines).where(and(eq(t.guidelines.canvasId, canvasId), eq(t.guidelines.name, name))),
+  )
 }
 
-function tokenRow(canvasId: string, token: DesignToken) {
-  return {
-    canvasId,
-    name: token.name,
-    type: token.type,
-    value: token.value,
-    themes: token.themes && Object.keys(token.themes).length ? token.themes : null,
-    description: token.description ?? null,
-    order: token.order,
-    updatedAt: token.updatedAt,
-    updatedBy: token.updatedBy,
-  }
-}
-
-/* Writes to one token run in order: a rename followed by an edit of the
+/* Writes to one token run in order (queueRowWrite): a rename followed by an edit of the
    same row must not let the earlier write land last on a pooled connection. */
-const tokenWrites = new Map<string, Promise<unknown>>()
-
 function queueTokenWrite(canvasId: string, name: string, write: () => Promise<unknown>) {
-  const key = `${canvasId}\0${name}`
-  const prior = tokenWrites.get(key) ?? Promise.resolve()
-  const next = prior.then(write, write)
-  tokenWrites.set(key, next)
-  swallow(next.finally(() => tokenWrites.get(key) === next && tokenWrites.delete(key)))
-}
-
-/** Every queued token write of a canvas, settled: what a canvas delete waits
- *  for, so a save still in the queue cannot put a row back afterwards. */
-function pendingTokenWrites(canvasId: string): Promise<unknown> {
-  const prefix = `${canvasId}\0`
-  return Promise.allSettled([...tokenWrites].filter(([key]) => key.startsWith(prefix)).map(([, write]) => write))
+  queueRowWrite(t.designTokens, `${canvasId}\0${name}`, canvasId, write)
 }
 
 export function saveToken(canvasId: string, token: DesignToken) {
+  if (isActorCanvas(canvasId)) return
   const row = tokenRow(canvasId, token)
   queueTokenWrite(canvasId, token.name, () =>
     db
@@ -563,6 +835,7 @@ export function saveToken(canvasId: string, token: DesignToken) {
 }
 
 export function deleteToken(canvasId: string, name: string) {
+  if (isActorCanvas(canvasId)) return
   queueTokenWrite(canvasId, name, () =>
     db.delete(t.designTokens).where(and(eq(t.designTokens.canvasId, canvasId), eq(t.designTokens.name, name))),
   )
@@ -572,11 +845,14 @@ export function deleteToken(canvasId: string, name: string) {
 const MAX_GUIDELINE_VERSIONS = 50
 
 export function saveGuidelineVersion(canvasId: string, name: string, markdown: string, by: string, at: number) {
-  swallow(appendGuidelineVersion(canvasId, name, markdown, by, at))
+  /* one id for every try, so a retry after a failed trim does not file the snapshot twice */
+  const version = { id: nanoid(10), canvasId, name, markdown, savedAt: at, savedBy: by }
+  queueRowWrite(t.guidelineVersions, `${canvasId}\0${name}`, canvasId, () => appendGuidelineVersion(version))
 }
 
-async function appendGuidelineVersion(canvasId: string, name: string, markdown: string, by: string, at: number) {
-  await db.insert(t.guidelineVersions).values({ id: nanoid(10), canvasId, name, markdown, savedAt: at, savedBy: by })
+async function appendGuidelineVersion(version: typeof t.guidelineVersions.$inferInsert) {
+  const { canvasId, name } = version
+  await db.insert(t.guidelineVersions).values(version).onConflictDoNothing()
   const excess = await db
     .select({ id: t.guidelineVersions.id })
     .from(t.guidelineVersions)
@@ -602,8 +878,13 @@ export function listGuidelineVersions(canvasId: string, name: string) {
     .orderBy(desc(t.guidelineVersions.savedAt))
 }
 
-/* Workspace and instance guidelines: the same single-shot writes and capped
-   history as the canvas docs above, keyed by scope instead of canvas. */
+/* fork: workspace and instance guidelines. The same ordered row writes and capped history as the
+   canvas docs above, keyed by scope instead of canvas; the scope is also what groups a scope's
+   queued writes, so a deleted workspace's rows go only once they have landed. */
+const scopeGroup = (scope: InheritedScope, scopeId: string) => `${scope}:${scopeId}`
+
+const scopedDocKey = (scope: InheritedScope, scopeId: string, name: string) => `${scope}\0${scopeId}\0${name}`
+
 export function saveScopedGuideline(scope: InheritedScope, scopeId: string, doc: GuidelineDoc) {
   const row = {
     scopeType: scope,
@@ -615,7 +896,7 @@ export function saveScopedGuideline(scope: InheritedScope, scopeId: string, doc:
     updatedAt: doc.updatedAt,
     updatedBy: doc.updatedBy,
   }
-  swallow(
+  queueRowWrite(t.scopedGuidelines, scopedDocKey(scope, scopeId, doc.name), scopeGroup(scope, scopeId), () =>
     db
       .insert(t.scopedGuidelines)
       .values(row)
@@ -633,14 +914,16 @@ export function saveScopedGuideline(scope: InheritedScope, scopeId: string, doc:
 }
 
 export function deleteScopedGuideline(scope: InheritedScope, scopeId: string, name: string) {
-  swallow(db.delete(t.scopedGuidelines).where(scopedDoc(scope, scopeId, name)))
-}
-
-function scopedDoc(scope: InheritedScope, scopeId: string, name: string) {
-  return and(
-    eq(t.scopedGuidelines.scopeType, scope),
-    eq(t.scopedGuidelines.scopeId, scopeId),
-    eq(t.scopedGuidelines.name, name),
+  queueRowWrite(t.scopedGuidelines, scopedDocKey(scope, scopeId, name), scopeGroup(scope, scopeId), () =>
+    db
+      .delete(t.scopedGuidelines)
+      .where(
+        and(
+          eq(t.scopedGuidelines.scopeType, scope),
+          eq(t.scopedGuidelines.scopeId, scopeId),
+          eq(t.scopedGuidelines.name, name),
+        ),
+      ),
   )
 }
 
@@ -660,34 +943,24 @@ export function saveScopedGuidelineVersion(
   by: string,
   at: number,
 ) {
-  swallow(appendScopedGuidelineVersion(scope, scopeId, name, markdown, by, at))
-}
-
-async function appendScopedGuidelineVersion(
-  scope: InheritedScope,
-  scopeId: string,
-  name: string,
-  markdown: string,
-  by: string,
-  at: number,
-) {
-  await db
-    .insert(t.scopedGuidelineVersions)
-    .values({ id: nanoid(10), scopeType: scope, scopeId, name, markdown, savedAt: at, savedBy: by })
-  const excess = await db
-    .select({ id: t.scopedGuidelineVersions.id })
-    .from(t.scopedGuidelineVersions)
-    .where(scopedVersionsOf(scope, scopeId, name))
-    .orderBy(desc(t.scopedGuidelineVersions.savedAt))
-    .offset(MAX_GUIDELINE_VERSIONS)
-  if (excess.length) {
+  /* one id for every try, as in saveGuidelineVersion */
+  const version = { id: nanoid(10), scopeType: scope, scopeId, name, markdown, savedAt: at, savedBy: by }
+  queueRowWrite(t.scopedGuidelineVersions, scopedDocKey(scope, scopeId, name), scopeGroup(scope, scopeId), async () => {
+    await db.insert(t.scopedGuidelineVersions).values(version).onConflictDoNothing()
+    const excess = await db
+      .select({ id: t.scopedGuidelineVersions.id })
+      .from(t.scopedGuidelineVersions)
+      .where(scopedVersionsOf(scope, scopeId, name))
+      .orderBy(desc(t.scopedGuidelineVersions.savedAt))
+      .offset(MAX_GUIDELINE_VERSIONS)
+    if (!excess.length) return
     await db.delete(t.scopedGuidelineVersions).where(
       inArray(
         t.scopedGuidelineVersions.id,
         excess.map((e) => e.id),
       ),
     )
-  }
+  })
 }
 
 /** Newest first, like listGuidelineVersions. */
@@ -701,41 +974,62 @@ export function listScopedGuidelineVersions(scope: InheritedScope, scopeId: stri
 
 /** A deleted workspace takes its guidelines and their history with it. */
 export function deleteScopedGuidelines(scope: InheritedScope, scopeId: string) {
-  swallow(
-    db
+  const group = scopeGroup(scope, scopeId)
+  queueRowWrite(t.scopedGuidelines, group, undefined, async () => {
+    await pendingRowWrites(group)
+    await db
       .delete(t.scopedGuidelines)
-      .where(and(eq(t.scopedGuidelines.scopeType, scope), eq(t.scopedGuidelines.scopeId, scopeId))),
-  )
-  swallow(
-    db
+      .where(and(eq(t.scopedGuidelines.scopeType, scope), eq(t.scopedGuidelines.scopeId, scopeId)))
+    await db
       .delete(t.scopedGuidelineVersions)
-      .where(and(eq(t.scopedGuidelineVersions.scopeType, scope), eq(t.scopedGuidelineVersions.scopeId, scopeId))),
+      .where(and(eq(t.scopedGuidelineVersions.scopeType, scope), eq(t.scopedGuidelineVersions.scopeId, scopeId)))
+  })
+}
+
+export interface StoredScopedGuideline {
+  scope: InheritedScope
+  scopeId: string
+  doc: GuidelineDoc
+}
+
+/** Every workspace and instance doc, for store.initScopedGuidelines: read at boot (at most twenty
+ *  short docs a scope, and no canvas) and by scripts/set-guideline.ts. */
+export async function loadScopedGuidelines(): Promise<StoredScopedGuideline[]> {
+  const rows = await db.select().from(t.scopedGuidelines).orderBy(t.scopedGuidelines.name)
+  return rows.flatMap((g) =>
+    g.scopeType === 'workspace' || g.scopeType === 'instance'
+      ? [
+          {
+            scope: g.scopeType as InheritedScope,
+            scopeId: g.scopeId,
+            doc: {
+              name: g.name,
+              markdown: g.markdown,
+              ...(g.title != null ? { title: g.title } : {}),
+              kind: isGuidelineKind(g.kind) ? g.kind : 'style',
+              updatedAt: g.updatedAt,
+              updatedBy: g.updatedBy,
+            },
+          },
+        ]
+      : [],
   )
 }
 
-/* Design memory: single-shot writes, like guidelines. */
-export function saveReference(canvasId: string, ref: MemoryReference) {
-  swallow(
-    db
-      .insert(t.memoryReferences)
-      .values({
-        id: ref.id,
-        canvasId,
-        frameId: ref.frameId,
-        title: ref.title,
-        html: ref.html,
-        width: ref.width,
-        height: ref.height,
-        pinnedBy: ref.pinnedBy,
-        pinnedAt: ref.pinnedAt,
-      })
-      .onConflictDoNothing(),
-  )
+/** The canvases below a scope with a doc of their own by this name. Asked of the database: the
+ *  server holds only the canvases someone has open. */
+export async function canvasesWithGuideline(scope: InheritedScope, scopeId: string, name: string) {
+  return db
+    .select({ id: t.canvases.id, name: t.canvases.name })
+    .from(t.guidelines)
+    .innerJoin(t.canvases, eq(t.canvases.id, t.guidelines.canvasId))
+    .where(and(eq(t.guidelines.name, name), scope === 'workspace' ? eq(t.canvases.workspaceId, scopeId) : undefined))
+    .orderBy(t.canvases.createdAt)
 }
 
-export function deleteReference(id: string) {
-  swallow(db.delete(t.memoryReferences).where(eq(t.memoryReferences.id, id)))
-}
+/* A summary or distillation can enqueue another upsert while a delete is waiting on the
+ *  database. Check at execution time, in row order. Keep no reference to a deleted decision. */
+const deletedDecisions = new WeakSet<DesignDecision>()
 
 export function saveDecision(canvasId: string, d: DesignDecision) {
   const row = {
@@ -750,11 +1044,24 @@ export function saveDecision(canvasId: string, d: DesignDecision) {
     at: d.at,
     distilledAt: d.distilledAt ?? null,
   }
-  swallow(
-    db
+  queueRowWrite(t.decisions, row.id, canvasId, async () => {
+    if (deletedDecisions.has(d)) return
+    await db
       .insert(t.decisions)
       .values(row)
-      .onConflictDoUpdate({ target: t.decisions.id, set: { summary: row.summary, distilledAt: row.distilledAt } }),
+      .onConflictDoUpdate({ target: t.decisions.id, set: { summary: row.summary, distilledAt: row.distilledAt } })
+  })
+}
+
+/** Acknowledge only a durable deletion, ordered after any earlier saves of this decision. */
+export function deleteDecision(canvasId: string, decision: DesignDecision): Promise<void> {
+  const { id } = decision
+  return awaited(
+    inRowOrder(t.decisions, id, canvasId, async () => {
+      await db.delete(t.decisions).where(and(eq(t.decisions.canvasId, canvasId), eq(t.decisions.id, id)))
+      deletedDecisions.add(decision)
+      markRowSaved(t.decisions, id)
+    }),
   )
 }
 
@@ -772,7 +1079,7 @@ export function saveProposal(canvasId: string, p: MemoryProposal) {
     resolvedBy: p.resolvedBy ?? null,
     resolvedAt: p.resolvedAt ?? null,
   }
-  swallow(
+  queueRowWrite(t.memoryProposals, row.id, canvasId, () =>
     db
       .insert(t.memoryProposals)
       .values(row)
@@ -783,39 +1090,25 @@ export function saveProposal(canvasId: string, p: MemoryProposal) {
   )
 }
 
-/* Streaming appends update a frame's html on every chunk — debounce per frame
-   so the DB sees one row write per burst, not one per keystroke of the reveal. */
-const frameTimers = new Map<string, NodeJS.Timeout>()
-const FRAME_DEBOUNCE_MS = 400
-
 /** Persist a duplicated page as one unit: the canvas's new page list and
  * every copied frame land together or not at all, so a copy is never half
  * there after a crash. Like saveCanvasCopy, success means durable. */
-export async function savePageCopy(c: Canvas, frames: Frame[]): Promise<void> {
+export function savePageCopy(c: Canvas, frames: Frame[]): Promise<void> {
+  return awaited(copyPage(c, frames))
+}
+
+/* in the canvas row's order (it writes the row): an older queued save, a retry included, must
+   not land over the copy's page list, nor the copy over a newer save */
+function copyPage(c: Canvas, frames: Frame[]): Promise<void> {
+  /* never a canvas on an actor: its actor copies the frames (server/actorHostCommands.ts) */
+  return inRowOrder(t.canvases, c.id, c.id, () => writePageCopy(c, frames))
+}
+
+async function writePageCopy(c: Canvas, frames: Frame[]): Promise<void> {
   await db.transaction(async (tx) => {
     await tx.update(t.canvases).set(canvasColumns(c)).where(eq(t.canvases.id, c.id))
     if (!frames.length) return
-    await tx.insert(t.frames).values(
-      frames.map((frame) => ({
-        id: frame.id,
-        canvasId: frame.canvasId,
-        pageId: frame.pageId ?? null,
-        name: frame.name,
-        x: frame.x,
-        y: frame.y,
-        width: frame.width,
-        height: frame.height,
-        html: frame.html,
-        createdAt: frame.createdAt,
-        updatedAt: frame.updatedAt,
-        updatedBy: frame.updatedBy,
-        demo: frame.demo ?? null,
-        hidden: frame.hidden ?? null,
-        locked: frame.locked ?? null,
-        z: frame.z ?? null,
-        rotation: frame.rotation ?? null,
-      })),
-    )
+    await tx.insert(t.frames).values(frames.map((frame) => frameRow(frame, frame.html)))
     const refs = frames.flatMap((frame) =>
       [...extractAssetIds(frame.html)].map((assetId) => ({ assetId, frameId: frame.id })),
     )
@@ -823,123 +1116,101 @@ export async function savePageCopy(c: Canvas, frames: Frame[]): Promise<void> {
   })
 }
 
-/** Write the frame now and resolve once it is on disk, for a caller that
- *  must write something naming the frame's content afterwards. */
-/* Frames whose latest state is not yet in the database, by write
-   generation: marked on every save, cleared only once a write that started
-   at the latest generation succeeds. A frame stays dirty through its
-   debounce, its write in flight and a failed write, and a dirty frame keeps
-   its canvas loaded (store.evictIdle) — dropping it would lose the only
-   copy, or reload the stored row over a newer one still being written. */
-const dirtyFrames = new Map<string, number>()
+const frameQueue = createFrameQueue(writeFrameRow)
+export const { saveFrameNow, frameWritePending, frameWriteBusy, retryFrameWrite } = frameQueue
 
-/** writes of a frame on their way to the database, counted */
-const writesInFlight = new Map<string, number>()
-
-function markDirty(frameId: string) {
-  dirtyFrames.set(frameId, (dirtyFrames.get(frameId) ?? 0) + 1)
-}
-
-export async function saveFrameNow(f: Frame): Promise<void> {
-  markDirty(f.id)
-  const existing = frameTimers.get(f.id)
-  if (existing) clearTimeout(existing)
-  frameTimers.delete(f.id)
-  await writeFrame(f)
+/** canvas-actors: a browser's edit its actor already holds; only the frame's row
+ *  (no html) and asset refs are left to keep. */
+export function adoptActorFrame(f: Frame) {
+  frameQueue.queueFrameRow(f)
 }
 
 export function saveFrame(f: Frame, immediate = false) {
-  markDirty(f.id)
-  const existing = frameTimers.get(f.id)
-  if (existing) clearTimeout(existing)
-  if (immediate) {
-    frameTimers.delete(f.id)
-    swallow(writeFrame(f))
-    return
-  }
-  frameTimers.set(
-    f.id,
-    setTimeout(() => {
-      frameTimers.delete(f.id)
-      swallow(writeFrame(f)) // f is mutated in place by the store, so the ref holds the latest state
-    }, FRAME_DEBOUNCE_MS),
-  )
+  /* canvas-actors: a canvas kept in an actor is written there (server/canvasWrites.ts); only its
+     row (no html) and asset refs are kept here */
+  frameQueue.queueFrameRow(f, immediate)
 }
 
-async function writeFrame(f: Frame) {
-  writesInFlight.set(f.id, (writesInFlight.get(f.id) ?? 0) + 1)
-  try {
-    await writeFrameRow(f)
-  } finally {
-    const left = (writesInFlight.get(f.id) ?? 1) - 1
-    if (left > 0) writesInFlight.set(f.id, left)
-    else writesInFlight.delete(f.id)
-  }
-}
-
-async function writeFrameRow(f: Frame) {
+async function writeFrameRow(f: Frame, allowWorker: boolean) {
+  const onActor = isActorCanvas(f.canvasId)
   /* a reference needs its definition's row: the canvas's queued component writes go first,
      and the frame is read once they have landed, as it stands then */
-  if (componentsOf?.(f.canvasId)?.length) {
-    const wasDirty = dirtyFrames.has(f.id)
+  if (!onActor && componentsOf?.(f.canvasId)?.length) {
+    const before = frameQueue.generation(f.id)
     await pendingComponentWrites(f.canvasId)
-    /* deleted while this waited (its frame, or its whole canvas): the row must not come back */
-    if ((wasDirty && !dirtyFrames.has(f.id)) || !componentsOf(f.canvasId)) return
+    /* A delete and a later save under the same id must not revive this frame. */
+    if (!componentsOf(f.canvasId) || (before && !frameWritePending(f.id))) return
+    if (allowWorker && frameQueue.generation(f.id) !== before) return
   }
-  const generation = dirtyFrames.get(f.id)
-  const html = f.html
-  const row = { ...frameRowOf(f), html: atRest(f.canvasId, html) }
+  const generation = frameQueue.generation(f.id)
+  /* canvas-actors: the row carries everything but the HTML, which lives on the actor; a frame
+     whose page is out of memory (an actor canvas's feeder files its fields alone) is never read */
+  const html = onActor && !htmlLoaded(f) ? undefined : f.html
+  // Capture the fields and the document together, before any worker wait.
+  const row = frameRow(f, '')
+  let resting = onActor ? '' : atRest(f.canvasId, html ?? '', allowWorker)
+  if (resting instanceof Promise) {
+    resting = await resting
+    // A later save owns its own debounce. A deleted or already flushed row must stay gone.
+    if (frameQueue.generation(f.id) !== generation || !componentsOf?.(f.canvasId) || isActorCanvas(f.canvasId)) return
+  }
+  row.html = resting
   const { id, createdAt, ...set } = row
   await db.insert(t.frames).values(row).onConflictDoUpdate({ target: t.frames.id, set })
   /* a save made while this one was in flight keeps the frame dirty */
-  if (dirtyFrames.get(f.id) === generation) dirtyFrames.delete(f.id)
-  await syncAssetRefs(f, html)
-}
-
-function frameRowOf(f: Frame) {
-  return {
-    id: f.id,
-    canvasId: f.canvasId,
-    pageId: f.pageId ?? null,
-    name: f.name,
-    x: f.x,
-    y: f.y,
-    width: f.width,
-    height: f.height,
-    html: f.html,
-    createdAt: f.createdAt,
-    updatedAt: f.updatedAt,
-    updatedBy: f.updatedBy,
-    demo: f.demo ?? null,
-    hidden: f.hidden ?? null,
-    locked: f.locked ?? null,
-    z: f.z ?? null,
-    rotation: f.rotation ?? null,
-    approval: f.approval ?? null,
-  }
-}
-
-/** A frame whose latest state is not yet stored: waiting on its debounce,
- *  its write in flight, or its write failed. Its canvas must stay loaded. */
-export function frameWritePending(frameId: string): boolean {
-  return dirtyFrames.has(frameId)
-}
-
-/** Write again a dirty frame with nothing scheduled or in flight: one whose
- *  write failed. The idle sweep calls this for the frames that keep their
- *  canvas from being dropped. */
-export function retryFrameWrite(f: Frame) {
-  if (dirtyFrames.has(f.id) && !frameTimers.has(f.id) && !writesInFlight.has(f.id)) saveFrame(f)
+  frameQueue.saved(f.id, generation)
+  if (html !== undefined) await syncAssetRefs(f, html)
 }
 
 /** Move a frame to another page without touching its html, for a frame
  *  whose canvas is not loaded (store.init's repair of an orphaned frame). */
 export function saveFramePage(frameId: string, pageId: string) {
+  /* not retried: the frame's own saves are not in the row queue, so a retry could land over a
+     later move of it. A repair that failed runs again at the next boot. */
   swallow(writeFramePage(frameId, pageId))
 }
 
 async function writeFramePage(frameId: string, pageId: string) {
   await db.update(t.frames).set({ pageId }).where(eq(t.frames.id, frameId))
+}
+
+/** canvas-actors: store.load of a canvas on an actor. Its frames as the actor
+ *  holds them (the authority), the actor followed from now on, and the rows
+ *  here brought in line with them (`aligned` false when that write failed).
+ *  `known` is what the store held. */
+export async function openActorFrames(
+  canvasId: string,
+  known: readonly Frame[],
+  wanted: ReadonlySet<string>,
+  metadataOnly = false,
+): Promise<{ frames: Frame[]; held: string[]; aligned: boolean }> {
+  // A crash can separate a metadata-only row repair from its background
+  // asset read. Force those versions through reconciliation again on open.
+  const pending = await db
+    .select({ id: t.frames.id })
+    .from(t.frames)
+    .where(and(eq(t.frames.canvasId, canvasId), eq(t.frames.assetRefsPending, true)))
+  const versions = new Map(known.map((frame) => [frame.id, frame.updatedAt]))
+  for (const { id } of pending) versions.delete(id)
+  /* besides the frames asked for: any the rows lack or hold at another version,
+     so the store's metadata (page, box, name) is the actor's for every frame */
+  const { frames, held } = await openActorCanvas(
+    canvasId,
+    (entry) => wanted.has(entry.id) || versions.get(entry.id) !== entry.updatedAt,
+    metadataOnly,
+  )
+  const aligned = await alignActorFrameRows(
+    canvasId,
+    frames,
+    known.map((frame) => ({ id: frame.id, updatedAt: versions.get(frame.id) ?? -1 })),
+    held,
+  )
+  return { frames, held, aligned }
+}
+
+/** canvas-actors: a later page load of a canvas whose actor is open. */
+export function readActorFrameHtml(canvasId: string, frameIds: readonly string[]): Promise<Frame[]> {
+  return readActorFrames(canvasId, frameIds)
 }
 
 /** ids per query when frame html is read by id */
@@ -961,6 +1232,8 @@ export async function loadFrameHtml(frameIds: readonly string[]): Promise<Map<st
 
 /** One frame's html, for a render of a frame whose canvas is not loaded. */
 export async function loadOneFrameHtml(frameId: string): Promise<string | undefined> {
+  const actorCanvas = actorCanvasOf(frameId)
+  if (actorCanvas) return loadActorFrameOneHtml(actorCanvas, frameId)
   const [row] = await db.select({ html: t.frames.html }).from(t.frames).where(eq(t.frames.id, frameId))
   return row?.html
 }
@@ -985,46 +1258,30 @@ const frameMetaColumns = {
   approval: t.frames.approval,
 }
 
-/* Frame design history: one row per burst boundary (see actions.ts), newest
+/* Frame design history: one row per burst boundary (see server/actions/versions.ts), newest
    kept to MAX_FRAME_VERSIONS per frame. Appends are fire-and-forget like every
    other write; reads happen only when someone opens the history. */
 const MAX_FRAME_VERSIONS = 50
-
-/* A version write reads the newest row before it inserts, so a frame's
-   deletion must queue behind its pending writes (and they behind each
-   other), or a late insert could put back history the delete just removed.
-   One queue per frame; deleteCanvas waits for every frame of the canvas. */
-const versionWrites = new Map<string, { canvasId: string; queued: Promise<unknown> }>()
-
-function queueVersionWrite(frameId: string, canvasId: string, work: () => Promise<unknown>) {
-  const previous = versionWrites.get(frameId)?.queued ?? Promise.resolve()
-  const queued = previous.then(work, work)
-  versionWrites.set(frameId, { canvasId, queued })
-  swallow(queued.finally(() => versionWrites.get(frameId)?.queued === queued && versionWrites.delete(frameId)))
-}
 
 /** A version is stored like a frame's row: its instances as references, made when its turn
  *  to be written comes, once the canvas's queued component writes have landed (a reference
  *  needs its definition's row). A preview or a restore renders them from the components as
  *  they are then. */
 export function saveFrameVersion(version: FrameVersion) {
-  queueVersionWrite(version.frameId, version.canvasId, async () => {
-    if (componentsOf?.(version.canvasId)?.length) await pendingComponentWrites(version.canvasId)
-    await appendFrameVersion({ ...version, html: atRest(version.canvasId, version.html) })
+  void queueVersionWrite(version.frameId, version.canvasId, async () => {
+    if (!isActorCanvas(version.canvasId) && componentsOf?.(version.canvasId)?.length)
+      await pendingComponentWrites(version.canvasId)
+    await appendFrameVersion({ ...version, html: await atRest(version.canvasId, version.html) })
   })
 }
 
-/** Settles once every queued version write the filter picks has landed. */
-function pendingVersionWrites(pick: (frameId: string, canvasId: string) => boolean) {
-  const queued = [...versionWrites].filter(([frameId, e]) => pick(frameId, e.canvasId)).map(([, e]) => e.queued)
-  return Promise.allSettled(queued)
-}
+type FrameWriter = Pick<Db, 'select' | 'insert' | 'delete'>
 
-async function appendFrameVersion(version: FrameVersion) {
+export async function appendFrameVersion(version: FrameVersion, writer: FrameWriter = db) {
   /* a burst that ended where it began (an edit typed and reverted) would
      snapshot the same state twice — the newest row already holds it. Size
      counts: the same document at another frame size is a state of its own */
-  const [latest] = await db
+  const [latest] = await writer
     .select({ html: t.frameVersions.html, width: t.frameVersions.width, height: t.frameVersions.height })
     .from(t.frameVersions)
     .where(eq(t.frameVersions.frameId, version.frameId))
@@ -1032,7 +1289,7 @@ async function appendFrameVersion(version: FrameVersion) {
     .limit(1)
   if (latest && latest.html === version.html && latest.width === version.width && latest.height === version.height)
     return
-  await db.insert(t.frameVersions).values({
+  await writer.insert(t.frameVersions).values({
     id: version.id,
     frameId: version.frameId,
     canvasId: version.canvasId,
@@ -1043,14 +1300,14 @@ async function appendFrameVersion(version: FrameVersion) {
     savedBy: version.savedBy,
     savedByKind: version.savedByKind ?? null,
   })
-  const excess = await db
+  const excess = await writer
     .select({ id: t.frameVersions.id })
     .from(t.frameVersions)
     .where(eq(t.frameVersions.frameId, version.frameId))
     .orderBy(desc(t.frameVersions.savedAt))
     .offset(MAX_FRAME_VERSIONS)
   if (excess.length) {
-    await db.delete(t.frameVersions).where(
+    await writer.delete(t.frameVersions).where(
       inArray(
         t.frameVersions.id,
         excess.map((e) => e.id),
@@ -1122,7 +1379,7 @@ export async function getFrameVersion(frameId: string, versionId: string): Promi
 
 /* A frame's stored HTML is its source: an asset only a component's stylesheet names (a
    background image) is in what the canvas composes into the frame, not in the row. The
-   server hands over that view (server/index.ts, `composedHtml`); without one, the HTML as
+   server hands over that view (server/wiring.ts, `composedHtml`); without one, the HTML as
    stored is read. */
 let assetView: (canvasId: string, html: string) => string = (_canvasId, html) => html
 
@@ -1134,28 +1391,63 @@ export function viewAssetsThrough(view: (canvasId: string, html: string) => stri
    set on every durable write (never increment/decrement — nothing to drift). A change to
    a component's stylesheet writes no frame, so an asset it starts to name joins a frame's
    refs with that frame's own next write. */
+/** canvas-actors: a frame's `asset_refs` worked out from this HTML (server/actorRefs.ts, for a
+ *  frame filed while its HTML was out of memory). Read there as a property of this module, which
+ *  knip cannot follow.
+ *  @public */
+export function writeAssetRefs(
+  { id, canvasId, updatedAt }: Pick<Frame, 'id' | 'canvasId' | 'updatedAt'>,
+  html: string,
+): Promise<void> {
+  return awaited(
+    db.transaction(async (tx) => {
+      const [row] = await tx
+        .select({ updatedAt: t.frames.updatedAt, pending: t.frames.assetRefsPending })
+        .from(t.frames)
+        .where(and(eq(t.frames.id, id), eq(t.frames.canvasId, canvasId)))
+        .for('update')
+      if (row && row.updatedAt > updatedAt) return
+      await syncAssetRefs({ id, canvasId }, html, tx)
+      if (row?.pending && row.updatedAt === updatedAt)
+        await tx.update(t.frames).set({ assetRefsPending: null }).where(eq(t.frames.id, id))
+    }),
+  )
+}
+
 /** A frame rendered again in memory with no write of it (a component it uses changed its
  *  markup, store.rerenderFrame): the assets it shows may have changed with the component. */
 export function refreshAssetRefs(frame: Frame) {
+  /* not retried: a frame's saves write its refs outside the row queue, and a late retry could
+     put back older ones. The frame's next save puts a failed one right. */
   swallow(syncAssetRefs(frame, frame.html))
 }
 
-async function syncAssetRefs(frame: Pick<Frame, 'id' | 'canvasId'>, html: string) {
+export async function syncAssetRefs(frame: Pick<Frame, 'id' | 'canvasId'>, html: string, writer: FrameWriter = db) {
   const frameId = frame.id
   const ids = [...extractAssetIds(assetView(frame.canvasId, html))]
-  await db.delete(t.assetRefs).where(eq(t.assetRefs.frameId, frameId))
+  await writer.delete(t.assetRefs).where(eq(t.assetRefs.frameId, frameId))
   if (ids.length) {
-    await db
+    await writer
       .insert(t.assetRefs)
       .values(ids.map((assetId) => ({ assetId, frameId })))
       .onConflictDoNothing()
   }
 }
 
-export function deleteCanvas(canvasId: string) {
+/** `onActor`: whether its actor is cleared too, for a canvas this process never read. */
+export function deleteCanvas(canvasId: string, onActor = isActorCanvas(canvasId)) {
+  if (onActor) destroyOnActor(canvasId)
+  /* a row write of the canvas still queued (a run's reply, then its completion) would
+     otherwise put its row back after the delete: every delete waits for them */
+  const written = pendingRowWrites(canvasId)
+  const purge = (table: PgTable, write: () => Promise<unknown>) =>
+    queueRowWrite(table, canvasId, undefined, async () => {
+      await written
+      await write()
+    })
   /* refs must go before the frames rows the subquery reads */
-  swallow(
-    db
+  purge(t.frames, async () => {
+    await db
       .delete(t.assetRefs)
       .where(
         inArray(
@@ -1163,55 +1455,55 @@ export function deleteCanvas(canvasId: string) {
           db.select({ id: t.frames.id }).from(t.frames).where(eq(t.frames.canvasId, canvasId)),
         ),
       )
-      .then(() => db.delete(t.frames).where(eq(t.frames.canvasId, canvasId))),
-  )
-  /* a queued task or feedback write (a run's reply, then its completion)
-     would otherwise re-insert its row after the delete */
-  swallow(pendingRowWrites(taskWrites, canvasId).then(() => db.delete(t.tasks).where(eq(t.tasks.canvasId, canvasId))))
-  swallow(
-    pendingRowWrites(feedbackWrites, canvasId).then(() =>
-      db.delete(t.feedback).where(eq(t.feedback.canvasId, canvasId)),
-    ),
-  )
-  swallow(db.delete(t.comments).where(eq(t.comments.canvasId, canvasId)))
-  swallow(db.delete(t.activity).where(eq(t.activity.canvasId, canvasId)))
-  swallow(db.delete(t.guidelines).where(eq(t.guidelines.canvasId, canvasId)))
-  swallow(
-    pendingComponentWrites(canvasId).then(async () => {
-      await db.delete(t.components).where(eq(t.components.canvasId, canvasId))
-      await db.delete(t.componentRevisions).where(eq(t.componentRevisions.canvasId, canvasId))
-      const prefix = componentKey(canvasId, '')
-      for (const key of revisionsFiled.keys()) if (key.startsWith(prefix)) revisionsFiled.delete(key)
-    }),
-  )
-  swallow(db.delete(t.storybookSources).where(eq(t.storybookSources.canvasId, canvasId)))
-  swallow(db.delete(t.libraryComponents).where(eq(t.libraryComponents.canvasId, canvasId)))
-  swallow(db.delete(t.guidelineVersions).where(eq(t.guidelineVersions.canvasId, canvasId)))
-  swallow(
-    pendingTokenWrites(canvasId).then(() => db.delete(t.designTokens).where(eq(t.designTokens.canvasId, canvasId))),
-  )
-  swallow(
-    pendingVersionWrites((_, c) => c === canvasId).then(() =>
-      db.delete(t.frameVersions).where(eq(t.frameVersions.canvasId, canvasId)),
-    ),
-  )
-  swallow(db.delete(t.memoryReferences).where(eq(t.memoryReferences.canvasId, canvasId)))
-  swallow(db.delete(t.decisions).where(eq(t.decisions.canvasId, canvasId)))
-  swallow(db.delete(t.memoryProposals).where(eq(t.memoryProposals.canvasId, canvasId)))
-  swallow(db.delete(t.canvasMembers).where(eq(t.canvasMembers.canvasId, canvasId)))
-  swallow(db.delete(t.canvases).where(eq(t.canvases.id, canvasId)))
+    await db.delete(t.frames).where(eq(t.frames.canvasId, canvasId))
+  })
+  purge(t.propertyEdits, () => db.delete(t.propertyEdits).where(eq(t.propertyEdits.canvasId, canvasId)))
+  purge(t.tasks, () => db.delete(t.tasks).where(eq(t.tasks.canvasId, canvasId)))
+  purge(t.feedback, () => db.delete(t.feedback).where(eq(t.feedback.canvasId, canvasId)))
+  purge(t.comments, () => db.delete(t.comments).where(eq(t.comments.canvasId, canvasId)))
+  purge(t.activity, () => db.delete(t.activity).where(eq(t.activity.canvasId, canvasId)))
+  purge(t.guidelines, () => db.delete(t.guidelines).where(eq(t.guidelines.canvasId, canvasId)))
+  purge(t.components, async () => {
+    await pendingComponentWrites(canvasId)
+    await db.delete(t.components).where(eq(t.components.canvasId, canvasId))
+    await db.delete(t.componentRevisions).where(eq(t.componentRevisions.canvasId, canvasId))
+    forgetRevisionsFiled(canvasId)
+  })
+  purge(t.storybookSources, () => db.delete(t.storybookSources).where(eq(t.storybookSources.canvasId, canvasId)))
+  purge(t.libraryComponents, () => db.delete(t.libraryComponents).where(eq(t.libraryComponents.canvasId, canvasId)))
+  purge(t.guidelineVersions, () => db.delete(t.guidelineVersions).where(eq(t.guidelineVersions.canvasId, canvasId)))
+  purge(t.designTokens, () => db.delete(t.designTokens).where(eq(t.designTokens.canvasId, canvasId)))
+  purge(t.frameVersions, async () => {
+    await pendingVersionWrites((_, c) => c === canvasId)
+    await db.delete(t.frameVersions).where(eq(t.frameVersions.canvasId, canvasId))
+  })
+  // Legacy pin snapshots stay private until their canvas is deleted.
+  purge(t.memoryReferences, () => db.delete(t.memoryReferences).where(eq(t.memoryReferences.canvasId, canvasId)))
+  purge(t.decisions, () => db.delete(t.decisions).where(eq(t.decisions.canvasId, canvasId)))
+  purge(t.memoryProposals, () => db.delete(t.memoryProposals).where(eq(t.memoryProposals.canvasId, canvasId)))
+  purge(t.canvasMembers, () => db.delete(t.canvasMembers).where(eq(t.canvasMembers.canvasId, canvasId)))
+  purge(t.canvases, () => db.delete(t.canvases).where(eq(t.canvases.id, canvasId)))
 }
 
-export function deleteFrame(frameId: string) {
-  dirtyFrames.delete(frameId)
-  const timer = frameTimers.get(frameId)
-  if (timer) {
-    clearTimeout(timer)
-    frameTimers.delete(frameId)
-  }
-  swallow(db.delete(t.frames).where(eq(t.frames.id, frameId)))
+/** Frame rows being deleted, or whose deletion failed (frame id -> its canvas): memory no longer
+ *  holds a frame its table still does, so its canvas stays in memory (`canvasWritesPending`). */
+const frameDeletes = new Map<string, string>()
+
+export function deleteFrame(frameId: string, canvasId: string) {
+  frameQueue.cancel(frameId)
+  /* not retried: a frame's saves are not in the row queue, so a late retry could delete the row
+     of a frame brought back since */
+  frameDeletes.set(frameId, canvasId)
+  swallow(
+    db
+      .delete(t.frames)
+      .where(eq(t.frames.id, frameId))
+      .then(() => {
+        if (frameDeletes.get(frameId) === canvasId) frameDeletes.delete(frameId)
+      }),
+  )
   swallow(db.delete(t.assetRefs).where(eq(t.assetRefs.frameId, frameId)))
-  queueVersionWrite(frameId, versionWrites.get(frameId)?.canvasId ?? '', () =>
+  void queueVersionWrite(frameId, versionCanvas(frameId) ?? '', () =>
     db.delete(t.frameVersions).where(eq(t.frameVersions.frameId, frameId)),
   )
 }
@@ -1251,30 +1543,6 @@ function repoCardFields(kind: string | null, payload: string | null): Pick<Agent
   }
 }
 
-/* Task rows are written as whole snapshots and never awaited by callers, so
-   two quick edits could otherwise race on the pool and leave the older one
-   in the table. Writes to the same task queue behind each other instead. */
-/* queued writes per row id, with the canvas each belongs to, so deleting a
-   canvas can wait for its rows' writes instead of having one land after */
-interface QueuedWrite {
-  canvasId: string
-  write: Promise<unknown>
-}
-
-/** Chain `write` after the row's earlier writes, in order. */
-function queueRowWrite(queue: Map<string, QueuedWrite>, id: string, canvasId: string, write: () => Promise<unknown>) {
-  const queued = (queue.get(id)?.write ?? Promise.resolve()).then(write, write)
-  queue.set(id, { canvasId, write: queued })
-  swallow(queued.finally(() => queue.get(id)?.write === queued && queue.delete(id)))
-}
-
-/** Settles once every write queued so far for this canvas's rows has. */
-function pendingRowWrites(queue: Map<string, QueuedWrite>, canvasId: string): Promise<unknown> {
-  return Promise.allSettled([...queue.values()].filter((q) => q.canvasId === canvasId).map((q) => q.write))
-}
-
-const taskWrites = new Map<string, QueuedWrite>()
-
 export function saveTask(canvasId: string, task: AgentTask) {
   const row = {
     id: task.id,
@@ -1301,6 +1569,7 @@ export function saveTask(canvasId: string, task: AgentTask) {
     frameIds: task.frameIds?.join(',') ?? null,
     runner: task.runner ? JSON.stringify(task.runner) : null,
     reply: task.reply ?? null,
+    ranOn: task.ranOn ?? null,
   }
   const write = () =>
     db
@@ -1310,6 +1579,7 @@ export function saveTask(canvasId: string, task: AgentTask) {
         target: t.tasks.id,
         set: {
           endedAt: row.endedAt,
+          auto: row.auto,
           status: row.status,
           agentName: row.agentName,
           agentKey: row.agentKey,
@@ -1319,17 +1589,15 @@ export function saveTask(canvasId: string, task: AgentTask) {
           failureReason: row.failureReason,
           pipeline: row.pipeline,
           stage: row.stage,
+          /* a repo card handed from the person's own agent to the Doop Agent changes it */
+          payload: row.payload,
           frameIds: row.frameIds,
           reply: row.reply,
+          ranOn: row.ranOn,
         },
       })
-  queueRowWrite(taskWrites, task.id, canvasId, write)
+  queueRowWrite(t.tasks, task.id, canvasId, write)
 }
-
-/* One feedback row is often saved twice in a row (its reply, then its
-   completion), and each write carries the whole state. Without an order the
-   older write can land last and undo the newer one, so writes per row queue. */
-const feedbackWrites = new Map<string, QueuedWrite>()
 
 export function saveFeedback(fb: TaskFeedback) {
   const row = {
@@ -1350,6 +1618,7 @@ export function saveFeedback(fb: TaskFeedback) {
     failureReason: fb.failureReason ?? null,
     runner: fb.runner ? JSON.stringify(fb.runner) : null,
     reply: fb.reply ?? null,
+    ranOn: fb.ranOn ?? null,
   }
   const write = () =>
     db
@@ -1365,18 +1634,291 @@ export function saveFeedback(fb: TaskFeedback) {
           failedAt: row.failedAt,
           failureReason: row.failureReason,
           reply: row.reply,
+          ranOn: row.ranOn,
         },
       })
-  queueRowWrite(feedbackWrites, fb.id, fb.canvasId, write)
+  queueRowWrite(t.feedback, fb.id, fb.canvasId, write)
+}
+
+/* Agent tasks and their feedback are read per canvas when it opens or is asked about (server/actions/taskLog.ts), never
+   at boot. What a restart left half done is settled in the table first (settleInterruptedWork). */
+
+function taskFromRow(row: typeof t.tasks.$inferSelect): AgentTask {
+  return {
+    id: row.id,
+    agentName: row.agentName,
+    ...(row.agentKey != null ? { agentKey: row.agentKey } : {}),
+    ...(row.owner != null ? { owner: row.owner } : {}),
+    color: row.color,
+    status: row.status,
+    startedAt: row.startedAt,
+    ...(row.endedAt != null ? { endedAt: row.endedAt } : {}),
+    ...(row.auto ? { auto: true } : {}),
+    ...(row.queuedBy != null ? { queuedBy: row.queuedBy } : {}),
+    ...(row.queuedByUserId != null ? { queuedByUserId: row.queuedByUserId } : {}),
+    ...(row.claimedAt != null ? { claimedAt: row.claimedAt } : {}),
+    ...(row.failedAt != null ? { failedAt: row.failedAt } : {}),
+    ...(row.failureReason != null ? { failureReason: row.failureReason } : {}),
+    ...(row.pipeline ? { pipeline: row.pipeline.split(',').filter(Boolean) } : {}),
+    ...(row.stage != null ? { stage: row.stage } : {}),
+    ...(row.attachments ? { attachments: row.attachments.split(',').filter(Boolean) } : {}),
+    ...repoCardFields(row.kind, row.payload),
+    ...scopeField(row.scope),
+    ...(row.frameIds ? { frameIds: row.frameIds.split(',').filter(Boolean) } : {}),
+    ...runnerField(row.runner),
+    ...(row.reply != null ? { reply: row.reply } : {}),
+    ...(row.ranOn != null ? { ranOn: row.ranOn } : {}),
+  }
+}
+
+function feedbackFromRow(row: typeof t.feedback.$inferSelect): TaskFeedback {
+  return {
+    id: row.id,
+    taskId: row.taskId,
+    canvasId: row.canvasId,
+    agentName: row.agentName,
+    ...(row.targetAgent != null ? { targetAgent: row.targetAgent } : {}),
+    from: row.fromName,
+    ...(row.fromUserId != null ? { fromUserId: row.fromUserId } : {}),
+    ...runnerField(row.runner),
+    text: row.text,
+    at: row.at,
+    ...(row.deliveredAt != null ? { deliveredAt: row.deliveredAt } : {}),
+    ...(row.claimedBy != null ? { claimedBy: row.claimedBy } : {}),
+    ...(row.claimedByResident != null ? { claimedByResident: row.claimedByResident } : {}),
+    ...(row.completedAt != null ? { completedAt: row.completedAt } : {}),
+    ...(row.failedAt != null ? { failedAt: row.failedAt } : {}),
+    ...(row.failureReason != null ? { failureReason: row.failureReason } : {}),
+    ...(row.reply != null ? { reply: row.reply } : {}),
+    ...(row.ranOn != null ? { ranOn: row.ranOn } : {}),
+  }
+}
+
+/** A canvas's newest tasks (and every card still on its board, however old: the cap bounds
+ *  history, never open work) and newest feedback, newest first, after the writes still on
+ *  their way to the table. */
+export async function readTasks(canvasId: string): Promise<{ tasks: AgentTask[]; feedback: TaskFeedback[] }> {
+  await Promise.all([pendingRowWrites(canvasId, t.tasks), pendingRowWrites(canvasId, t.feedback)])
+  const [newest, openCards, feedbackRows] = await Promise.all([
+    db.select().from(t.tasks).where(eq(t.tasks.canvasId, canvasId)).orderBy(desc(t.tasks.startedAt)).limit(LOG_CAP),
+    db
+      .select()
+      .from(t.tasks)
+      .where(and(eq(t.tasks.canvasId, canvasId), isNull(t.tasks.endedAt), isNotNull(t.tasks.queuedBy))),
+    db.select().from(t.feedback).where(eq(t.feedback.canvasId, canvasId)).orderBy(desc(t.feedback.at)).limit(LOG_CAP),
+  ])
+  const ids = new Set(newest.map((row) => row.id))
+  const older = openCards.filter((row) => !ids.has(row.id)).sort((a, b) => b.startedAt - a.startedAt)
+  return { tasks: [...newest, ...older].map(taskFromRow), feedback: feedbackRows.map(feedbackFromRow) }
+}
+
+/** The canvas a task (or a feedback entry) is on: from its write still queued or given up (the
+ *  row may not exist yet), else its row. */
+export async function taskCanvasId(taskId: string): Promise<string | undefined> {
+  const queued = rowCanvas(t.tasks, taskId)
+  if (queued) return queued
+  const [row] = await db.select({ canvasId: t.tasks.canvasId }).from(t.tasks).where(eq(t.tasks.id, taskId))
+  return row?.canvasId
+}
+
+export async function feedbackCanvasId(feedbackId: string): Promise<string | undefined> {
+  const queued = rowCanvas(t.feedback, feedbackId)
+  if (queued) return queued
+  const [row] = await db.select({ canvasId: t.feedback.canvasId }).from(t.feedback).where(eq(t.feedback.id, feedbackId))
+  return row?.canvasId
+}
+
+/** Has a task or feedback write of this canvas not landed yet, on its way or given up? Its tasks
+ *  stay in memory until it has. */
+export function taskWritesPending(canvasId: string): boolean {
+  return hasRowWrites(canvasId, t.tasks, t.feedback)
+}
+
+/** The canvas's tasks and feedback whose last write was given up: to save again from memory. */
+export function lostTaskWrites(canvasId: string): { tasks: string[]; feedback: string[] } {
+  return { tasks: lostRowIds(canvasId, t.tasks), feedback: lostRowIds(canvasId, t.feedback) }
+}
+
+/** For the home list, of canvases whose tasks are not in memory: the agents that worked on
+ *  each among its newest tasks (one entry per name and owner, with when it last started), and
+ *  its unfinished tasks. */
+export async function readTaskSummaries(canvasIds: readonly string[]): Promise<{
+  agents: { canvasId: string; name: string; owner: string | undefined; lastAt: number }[]
+  open: Map<string, AgentTask[]>
+}> {
+  const open = new Map<string, AgentTask[]>()
+  if (!canvasIds.length) return { agents: [], open }
+  const ids = sql.join(
+    canvasIds.map((id) => sql`${id}`),
+    sql`, `,
+  )
+  const [agentRows, openRows] = await Promise.all([
+    /* each canvas's newest tasks through (canvas_id, started_at): never its whole history */
+    db.execute(sql`
+      select n.canvas_id, n.agent_name, n.owner, max(n.started_at) as last_at
+      from canvases c
+      cross join lateral (
+        select canvas_id, agent_name, owner, started_at from tasks
+        where tasks.canvas_id = c.id order by tasks.started_at desc limit ${LOG_CAP}
+      ) n
+      where c.id in (${ids}) and n.agent_name <> ''
+      group by n.canvas_id, n.agent_name, n.owner`),
+    /* through tasks_open_idx: unfinished tasks are a handful */
+    db
+      .select()
+      .from(t.tasks)
+      .where(and(inArray(t.tasks.canvasId, [...canvasIds]), isNull(t.tasks.endedAt), isNull(t.tasks.failedAt)))
+      .orderBy(desc(t.tasks.startedAt)),
+  ])
+  for (const row of openRows) open.set(row.canvasId, [...(open.get(row.canvasId) ?? []), taskFromRow(row)])
+  const rows = (agentRows as unknown as { rows: Record<string, unknown>[] }).rows
+  const agents = rows.map((row) => ({
+    canvasId: String(row.canvas_id),
+    name: String(row.agent_name),
+    owner: row.owner == null ? undefined : String(row.owner),
+    lastAt: Number(row.last_at),
+  }))
+  return { agents, open }
+}
+
+/** Canvases with an unfinished task: the ones a Live Activity can follow. */
+export async function canvasesWithOpenTasks(): Promise<Set<string>> {
+  const rows = await db
+    .selectDistinct({ canvasId: t.tasks.canvasId })
+    .from(t.tasks)
+    .where(and(isNull(t.tasks.endedAt), isNull(t.tasks.failedAt)))
+  return new Set(rows.map((row) => row.canvasId))
+}
+
+/** Of these canvases (every canvas, when not given), the ones with a board card no agent has
+ *  claimed yet that a resident agent may pick up: not a repo card queued for the person's own
+ *  agent (`payload.outside`). */
+export async function canvasesWithWaitingCards(canvasIds?: readonly string[]): Promise<Set<string>> {
+  if (canvasIds && !canvasIds.length) return new Set()
+  const rows = await db
+    .select({ canvasId: t.tasks.canvasId, kind: t.tasks.kind, payload: t.tasks.payload })
+    .from(t.tasks)
+    .where(
+      and(
+        isNull(t.tasks.endedAt),
+        isNull(t.tasks.failedAt),
+        isNotNull(t.tasks.queuedBy),
+        eq(t.tasks.agentName, ''),
+        canvasIds ? inArray(t.tasks.canvasId, [...canvasIds]) : undefined,
+      ),
+    )
+  return new Set(
+    rows.filter((row) => !repoCardFields(row.kind, row.payload).payload?.outside).map((row) => row.canvasId),
+  )
+}
+
+/** Of these canvases, the ones with a comment asking an agent for work that no agent took yet. */
+export async function canvasesWithWaitingComments(canvasIds: readonly string[]): Promise<Set<string>> {
+  if (!canvasIds.length) return new Set()
+  const rows = await db
+    .selectDistinct({ canvasId: t.comments.canvasId })
+    .from(t.comments)
+    .where(
+      and(
+        eq(t.comments.forAgent, true),
+        isNull(t.comments.claimedBy),
+        isNull(t.comments.failedAt),
+        isNull(t.comments.resolvedAt),
+        inArray(t.comments.canvasId, [...canvasIds]),
+      ),
+    )
+  return new Set(rows.map((row) => row.canvasId))
+}
+
+/** Of these canvases, the ones with feedback not handed to an agent yet. */
+export async function canvasesWithWaitingFeedback(canvasIds: readonly string[]): Promise<Set<string>> {
+  if (!canvasIds.length) return new Set()
+  const rows = await db
+    .selectDistinct({ canvasId: t.feedback.canvasId })
+    .from(t.feedback)
+    .where(
+      and(isNull(t.feedback.deliveredAt), isNull(t.feedback.failedAt), inArray(t.feedback.canvasId, [...canvasIds])),
+    )
+  return new Set(rows.map((row) => row.canvasId))
+}
+
+/**
+ * At boot, before anything reads a canvas's tasks: work the last process left half done ends
+ * the way a person can see. A status task still open closes (no agent of that process will
+ * post again); a server-side job (an import) it was running fails, its last word saying so; a
+ * board card an agent had claimed pauses as failed for a person to retry. Feedback an agent had
+ * taken and not finished fails too, retryable.
+ */
+export async function settleInterruptedWork(now = Date.now()): Promise<void> {
+  const stopped = 'The agent stopped before finishing. Retry when you are ready.'
+  const [openTasks, takenFeedback] = await Promise.all([
+    db
+      .select({
+        id: t.tasks.id,
+        agentName: t.tasks.agentName,
+        queuedBy: t.tasks.queuedBy,
+        failedAt: t.tasks.failedAt,
+        failureReason: t.tasks.failureReason,
+      })
+      .from(t.tasks)
+      .where(isNull(t.tasks.endedAt)),
+    db
+      .select({ id: t.feedback.id, claimedBy: t.feedback.claimedBy, claimedByResident: t.feedback.claimedByResident })
+      .from(t.feedback)
+      .where(and(isNotNull(t.feedback.deliveredAt), isNull(t.feedback.completedAt), isNull(t.feedback.failedAt))),
+  ])
+  const closed: string[] = []
+  const claimedCards: string[] = []
+  const writes: Promise<unknown>[] = []
+  for (const row of openTasks) {
+    if (row.queuedBy != null) {
+      if (row.agentName && row.failedAt == null) claimedCards.push(row.id)
+    } else if (isJobWorker(row.agentName)) {
+      const status = `${row.agentName} was interrupted by a server restart — start it again`
+      writes.push(
+        db
+          .update(t.tasks)
+          .set({ endedAt: now, status, failedAt: row.failedAt ?? now, failureReason: row.failureReason ?? status })
+          .where(eq(t.tasks.id, row.id)),
+      )
+    } else closed.push(row.id)
+  }
+  if (closed.length) writes.push(db.update(t.tasks).set({ endedAt: now }).where(inArray(t.tasks.id, closed)))
+  if (claimedCards.length)
+    writes.push(
+      db.update(t.tasks).set({ failedAt: now, failureReason: stopped }).where(inArray(t.tasks.id, claimedCards)),
+    )
+  /* a resident run's claim (or, from before claims recorded it, a built-in agent's) is this
+     process's own run; any other claim was an outside agent's, cut off from this server */
+  const resident = takenFeedback.filter(
+    (row) => row.claimedByResident ?? roleByAgentName(row.claimedBy ?? undefined, AGENT_ROLES) != null,
+  )
+  const outside = takenFeedback.filter((row) => !resident.includes(row))
+  const failFeedback = (rows: { id: string }[], failureReason: string) => {
+    const ids = rows.map((row) => row.id)
+    if (ids.length)
+      writes.push(db.update(t.feedback).set({ failedAt: now, failureReason }).where(inArray(t.feedback.id, ids)))
+  }
+  failFeedback(resident, stopped)
+  failFeedback(outside, 'Interrupted by a server restart. Retry when you are ready.')
+  await Promise.all(writes)
 }
 
 export function saveComment(c: ElementComment) {
-  swallow(writeComment(c))
+  /* as committed now, like a canvas row */
+  const snapshot = { ...c }
+  queueRowWrite(t.comments, c.id, c.canvasId, () => writeComment(snapshot))
 }
 
 /** The comment's write, for a caller that must know it landed. */
 export function saveCommentNow(c: ElementComment): Promise<void> {
-  return writeComment(c)
+  /* in the comment row's order, like its background saves */
+  return awaited(
+    inRowOrder(t.comments, c.id, c.canvasId, async () => {
+      await writeComment(c)
+      markRowSaved(t.comments, c.id)
+    }),
+  )
 }
 
 async function writeComment(c: ElementComment): Promise<void> {
@@ -1394,6 +1936,8 @@ async function writeComment(c: ElementComment): Promise<void> {
     y: c.y ?? null,
     fromName: c.from,
     fromUserId: c.fromUserId ?? null,
+    authorKind: c.authorKind ?? null,
+    editedAt: c.editedAt ?? null,
     text: c.text,
     at: c.at,
     forAgent: c.forAgent ?? false,
@@ -1412,6 +1956,8 @@ async function writeComment(c: ElementComment): Promise<void> {
     .onConflictDoUpdate({
       target: t.comments.id,
       set: {
+        text: row.text,
+        editedAt: row.editedAt,
         /* a moved thread keeps its id and takes a new anchor */
         frameId: row.frameId,
         elementId: row.elementId,
@@ -1433,41 +1979,232 @@ async function writeComment(c: ElementComment): Promise<void> {
     })
 }
 
-export function saveActivity(canvasId: string, item: ActivityItem) {
-  swallow(
-    db.insert(t.activity).values({
-      id: item.id,
-      canvasId,
-      actorName: item.actorName,
-      actorKind: item.actorKind,
-      actorColor: item.actorColor,
-      message: item.message,
-      frameId: item.frameId ?? null,
-      at: item.at,
+/* A canvas's comments are read into memory when the canvas is in use (actions.comments) and
+   dropped when it is left; boot reads none. What spans canvases asks the table. */
+
+/** How many comments of a canvas memory keeps, newest first. */
+const COMMENTS_KEPT = 100
+
+function commentOf(row: typeof t.comments.$inferSelect): ElementComment {
+  return {
+    id: row.id,
+    canvasId: row.canvasId,
+    ...(row.frameId != null ? { frameId: row.frameId } : {}),
+    ...(row.elementId != null ? { elementId: row.elementId } : {}),
+    ...(row.elementOrigin != null ? { elementOrigin: row.elementOrigin } : {}),
+    snippet: row.snippet,
+    ...(row.pageId != null ? { pageId: row.pageId } : {}),
+    ...(row.x != null ? { x: row.x } : {}),
+    ...(row.y != null ? { y: row.y } : {}),
+    from: row.fromName,
+    ...(row.fromUserId != null ? { fromUserId: row.fromUserId } : {}),
+    text: row.text,
+    at: row.at,
+    ...(row.forAgent ? { forAgent: true } : {}),
+    ...(row.authorKind ? { authorKind: row.authorKind } : {}),
+    ...(row.editedAt != null ? { editedAt: row.editedAt } : {}),
+    ...(row.targetAgent != null ? { targetAgent: row.targetAgent } : {}),
+    ...(row.claimedBy != null ? { claimedBy: row.claimedBy } : {}),
+    ...(row.claimedAt != null ? { claimedAt: row.claimedAt } : {}),
+    ...(row.failedAt != null ? { failedAt: row.failedAt } : {}),
+    ...(row.failureReason != null ? { failureReason: row.failureReason } : {}),
+    ...(row.resolvedBy != null ? { resolvedBy: row.resolvedBy } : {}),
+    ...(row.resolvedAt != null ? { resolvedAt: row.resolvedAt } : {}),
+    ...(row.parentId != null ? { parentId: row.parentId } : {}),
+  }
+}
+
+/** A canvas's newest `COMMENTS_KEPT` comments, newest first, with the writes still on their way. */
+export async function readComments(canvasId: string): Promise<ElementComment[]> {
+  await pendingRowWrites(canvasId, t.comments)
+  const rows = await db
+    .select()
+    .from(t.comments)
+    .where(eq(t.comments.canvasId, canvasId))
+    .orderBy(desc(t.comments.at))
+    .limit(COMMENTS_KEPT)
+  return rows.map(commentOf)
+}
+
+/** Is a comment write of this canvas queued, in flight, or given up with no later one landed?
+ *  Then memory holds what the table does not, and its comments stay in memory. */
+export function commentWritePending(canvasId: string): boolean {
+  return hasRowWrites(canvasId, t.comments)
+}
+
+/** The canvas a comment is on, by its id alone (a link, a route), or undefined for none. */
+export async function readCommentCanvas(commentId: string): Promise<string | undefined> {
+  await pendingRow(t.comments, commentId)
+  const [row] = await db.select({ canvasId: t.comments.canvasId }).from(t.comments).where(eq(t.comments.id, commentId))
+  return row?.canvasId
+}
+
+/** Does a comment on this canvas ask an agent for work nobody has taken yet? */
+export async function hasOpenAgentComments(canvasId: string): Promise<boolean> {
+  await pendingRowWrites(canvasId, t.comments)
+  const [row] = await db
+    .select({ id: t.comments.id })
+    .from(t.comments)
+    .where(
+      and(
+        eq(t.comments.canvasId, canvasId),
+        eq(t.comments.forAgent, true),
+        isNull(t.comments.claimedBy),
+        isNull(t.comments.failedAt),
+        isNull(t.comments.resolvedAt),
+      ),
+    )
+    .limit(1)
+  return !!row
+}
+
+/** At boot: a request an agent had claimed but not finished when the process stopped will not
+ *  be finished, so it is failed, for the person to retry. Then the comments still anchored by a
+ *  positional CSS path from before element ids: comment id -> that path. */
+async function bootComments(): Promise<Map<string, string>> {
+  await db
+    .update(t.comments)
+    .set({ failedAt: Date.now(), failureReason: 'The agent stopped before finishing. Retry when you are ready.' })
+    .where(and(isNotNull(t.comments.claimedBy), isNull(t.comments.resolvedAt), isNull(t.comments.failedAt)))
+  const legacy = await db
+    .select({ id: t.comments.id, selector: t.comments.selector })
+    .from(t.comments)
+    .where(
+      and(isNull(t.comments.elementId), isNotNull(t.comments.frameId), notInArray(t.comments.selector, ['', 'body'])),
+    )
+  return new Map(legacy.flatMap(({ id, selector }) => (selector ? [[id, selector] as const] : [])))
+}
+
+/* Activity lines are never held in memory: each is written here and sent to the canvas's room
+   as it happens, and read back from the table when something shows them (the Activity tab, the
+   home feed). */
+
+function activityItem(row: typeof t.activity.$inferSelect): ActivityItem {
+  return {
+    id: row.id,
+    actorName: row.actorName,
+    actorKind: row.actorKind as ActivityItem['actorKind'],
+    actorColor: row.actorColor,
+    message: row.message,
+    ...(row.frameId != null ? { frameId: row.frameId } : {}),
+    at: row.at,
+  }
+}
+
+/** A canvas's newest activity lines, newest first: with the lines still on their way to the
+ *  table, so a reader who joined after one was sent to the room still gets it. */
+export async function readActivity(canvasId: string, limit: number): Promise<ActivityItem[]> {
+  await pendingRowWrites(canvasId, t.activity)
+  const rows = await db
+    .select()
+    .from(t.activity)
+    .where(eq(t.activity.canvasId, canvasId))
+    .orderBy(desc(t.activity.at))
+    .limit(limit)
+  return rows.map(activityItem)
+}
+
+/** The newest activity lines across these canvases, newest first, each with its canvas. */
+export async function readRecentActivity(
+  canvasIds: readonly string[],
+  limit: number,
+): Promise<(ActivityItem & { canvasId: string })[]> {
+  if (!canvasIds.length) return []
+  /* each canvas's newest few through (canvas_id, at), then the newest of those: never every row */
+  const result = await db.execute(sql`
+    select a.id, a.canvas_id, a.actor_name, a.actor_kind, a.actor_color, a.message, a.frame_id, a.at
+    from canvases c
+    cross join lateral (
+      select * from activity where activity.canvas_id = c.id order by activity.at desc limit ${limit}
+    ) a
+    where c.id in (${sql.join(
+      canvasIds.map((id) => sql`${id}`),
+      sql`, `,
+    )})
+    order by a.at desc
+    limit ${limit}`)
+  const rows = (result as unknown as { rows: Record<string, unknown>[] }).rows
+  return rows.map((row) => ({
+    ...activityItem({
+      id: String(row.id),
+      canvasId: String(row.canvas_id),
+      actorName: String(row.actor_name),
+      actorKind: String(row.actor_kind),
+      actorColor: String(row.actor_color),
+      message: String(row.message),
+      frameId: row.frame_id == null ? null : String(row.frame_id),
+      at: Number(row.at),
     }),
+    canvasId: String(row.canvas_id),
+  }))
+}
+
+export function saveActivity(canvasId: string, item: ActivityItem) {
+  queueRowWrite(t.activity, item.id, canvasId, () =>
+    db
+      .insert(t.activity)
+      .values({
+        id: item.id,
+        canvasId,
+        actorName: item.actorName,
+        actorKind: item.actorKind,
+        actorColor: item.actorColor,
+        message: item.message,
+        frameId: item.frameId ?? null,
+        at: item.at,
+      })
+      .onConflictDoNothing(),
   )
 }
 
-/** Flush pending debounced frame writes and queued version writes (called
- *  on shutdown): a design must not survive a restart without its history. */
-export async function flush(getFrame: (id: string) => Frame | undefined): Promise<void> {
-  /* a component write waiting out a retry gets its last try now: a frame's row waits for
-     its canvas's component writes (it may hold references to them), and must not sit out
-     the wait behind one */
-  draining = true
-  for (const wake of [...retryWaits]) wake()
-  /* every dirty frame, a failed write included, not only the debounced ones */
-  const ids = [...dirtyFrames.keys()]
-  for (const [, timer] of frameTimers) clearTimeout(timer)
-  frameTimers.clear()
-  await Promise.allSettled(
-    ids.map((id) => {
-      const f = getFrame(id)
-      return f ? writeFrame(f) : Promise.resolve()
-    }),
-  )
-  await pendingVersionWrites(() => true)
-  await pendingComponentWrites()
+/** What this module has waiting for the database, counted: frames not yet stored (on their
+ *  debounce, in flight or failed), queued version and component writes, and the background
+ *  writes in flight (`swallow`: canvas rows, comments, activity, the task and feedback queues),
+ *  and the writes callers await (`awaited`: canvas and page copies). */
+export function pendingWrites() {
+  return {
+    frames: frameQueue.dirtyCount(),
+    versions: versionCount(),
+    components: componentCount(),
+    ...writeCounts(),
+  }
+}
+
+/** Shutdown: every write this module has waiting, landed, and what was waiting when it began.
+ *  A component write waiting out a retry gets its last try at once, every dirty frame is written
+ *  (a failed one included, not only the debounced ones), then `settleWrites` waits for the rest,
+ *  the background writes and the task and feedback queues among them, again while one leaves
+ *  another behind. */
+export async function flush(getFrame: (id: string) => Frame | undefined): Promise<ReturnType<typeof pendingWrites>> {
+  const waiting = pendingWrites()
+  /* a frame's row waits for its canvas's component writes (it may hold references to them),
+     and must not sit out a retry's wait behind one */
+  stopRetryDelays()
+  await frameQueue.drain(getFrame, true)
+  await settleWrites(getFrame)
+  return waiting
+}
+
+/** The writes this module has waiting, landed: the last part of `flush`, and for tests
+ *  (`POST /test/settle-writes`, behind DOOP_TEST_HOOKS) a way to read stored state or restart the
+ *  server without sleeping past FRAME_DEBOUNCE_MS. A debounced frame row is written now instead of
+ *  when its timer fires; then queued version and component writes, every background write
+ *  (`swallow`) and the writes callers await (`awaited`) are awaited, again while one leaves another behind. On its own it leaves the server as it runs: a failed component write keeps its retry
+ *  wait (up to 35 s), a frame whose write failed is not tried again, and actor content is not
+ *  drained. */
+export async function settleWrites(getFrame: (id: string) => Frame | undefined): Promise<void> {
+  const idle = () => {
+    const { background, awaited } = writeCounts()
+    return !frameQueue.scheduled() && !versionCount() && !componentCount() && !background && !awaited
+  }
+  for (let round = 0; round < 20; round++) {
+    await frameQueue.drain(getFrame, false)
+    await pendingVersionWrites(() => true)
+    await pendingComponentWrites()
+    await waitForWrites()
+    if (idle()) return
+  }
+  throw new Error('database writes kept coming after 20 rounds')
 }
 
 /* ------------------------------------------------------------------ */
@@ -1475,97 +2212,63 @@ export async function flush(getFrame: (id: string) => Frame | undefined): Promis
 /* ------------------------------------------------------------------ */
 
 export interface Hydrated {
-  canvases: Canvas[]
-  tasks: Map<string, AgentTask[]> // canvasId -> newest first
-  feedback: Map<string, TaskFeedback[]>
-  comments: Map<string, ElementComment[]>
   /** comment id -> the positional CSS path an element comment was anchored
    *  by before element ids; `backfillElementIds` turns each into a stamp */
   legacyCommentSelectors: Map<string, string>
-  activity: Map<string, ActivityItem[]>
-  decisions: Map<string, DesignDecision[]>
-  proposals: Map<string, MemoryProposal[]>
-  /** workspace and instance guideline docs, for store.initScopedGuidelines */
-  scopedGuidelines: { scope: InheritedScope; scopeId: string; doc: GuidelineDoc }[]
 }
 
 const LOG_CAP = 100
 
-type ScopedGuidelineRow = typeof t.scopedGuidelines.$inferSelect
-
-function toScopedGuidelines(rows: ScopedGuidelineRow[]): Hydrated['scopedGuidelines'] {
-  return rows.flatMap((g) =>
-    g.scopeType === 'workspace' || g.scopeType === 'instance'
-      ? [
-          {
-            scope: g.scopeType as InheritedScope,
-            scopeId: g.scopeId,
-            doc: {
-              name: g.name,
-              markdown: g.markdown,
-              ...(g.title != null ? { title: g.title } : {}),
-              kind: isGuidelineKind(g.kind) ? g.kind : 'style',
-              updatedAt: g.updatedAt,
-              updatedBy: g.updatedBy,
-            },
-          },
-        ]
-      : [],
-  )
-}
-
-/** The workspace and instance docs alone — for a process that needs them
- *  without the rest of hydrate() (scripts/set-guideline.ts). */
-export async function loadScopedGuidelines(): Promise<Hydrated['scopedGuidelines']> {
-  return toScopedGuidelines(await db.select().from(t.scopedGuidelines).orderBy(t.scopedGuidelines.name))
-}
-
 /* every column but the retired inline history, which is most of the table's bytes */
 const { legacyHistory: _legacyHistory, ...componentColumns } = getTableColumns(t.components)
 
+/** What boot reads: no canvas (each is read when something opens it, `store.open`), only the
+ *  comments still anchored the old way. */
 export async function hydrate(): Promise<Hydrated> {
-  const [
-    canvasRows,
-    frameRows,
-    taskRows,
-    feedbackRows,
-    commentRows,
-    activityRows,
-    guidelineRows,
-    componentRows,
-    revisionRowsStored,
-    tokenRows,
-    referenceRows,
-    decisionRows,
-    proposalRows,
-    memberRows,
-    scopedGuidelineRows,
-  ] = await Promise.all([
-    db.select().from(t.canvases),
+  const legacyCommentSelectors = await bootComments()
+  /* earlier revisions are read per canvas when something needs them (store.loadRevisions) */
+  revisionsFiled.clear()
+  return { legacyCommentSelectors }
+}
+
+/** Has the database any canvas at all? What boot asks before it seeds or imports, since it reads
+ *  no canvas. */
+export async function anyCanvas(): Promise<boolean> {
+  const [row] = await db.select({ id: t.canvases.id }).from(t.canvases).limit(1)
+  return row !== undefined
+}
+
+/** One canvas: its row, its frames without their HTML, members, components, tokens and guidelines.
+ *  What `store.open` reads for a canvas that is not in memory. Undefined when it has no row. */
+export async function readCanvas(canvasId: string): Promise<Canvas | undefined> {
+  const [[c], frameRows, guidelineRows, componentRows, tokenRows, memberRows] = await Promise.all([
+    db.select().from(t.canvases).where(eq(t.canvases.id, canvasId)),
     /* every column but html: frame HTML is most of the database and loads
        per canvas when something needs it (store.load) */
-    db.select(frameMetaColumns).from(t.frames),
-    db.select().from(t.tasks).orderBy(desc(t.tasks.startedAt)),
-    db.select().from(t.feedback).orderBy(desc(t.feedback.at)),
-    db.select().from(t.comments).orderBy(desc(t.comments.at)),
-    db.select().from(t.activity).orderBy(desc(t.activity.at)),
-    db.select().from(t.guidelines).orderBy(t.guidelines.name),
-    db.select(componentColumns).from(t.components).orderBy(t.components.name),
-    db.select().from(t.componentRevisions).orderBy(t.componentRevisions.rev),
-    db.select().from(t.designTokens).orderBy(t.designTokens.order, t.designTokens.name),
-    db.select().from(t.memoryReferences).orderBy(desc(t.memoryReferences.pinnedAt)),
-    db.select().from(t.decisions).orderBy(desc(t.decisions.at)),
-    db.select().from(t.memoryProposals).orderBy(desc(t.memoryProposals.at)),
-    db.select().from(t.canvasMembers).orderBy(t.canvasMembers.addedAt),
-    db.select().from(t.scopedGuidelines).orderBy(t.scopedGuidelines.name),
+    db.select(frameMetaColumns).from(t.frames).where(eq(t.frames.canvasId, canvasId)),
+    db.select().from(t.guidelines).where(eq(t.guidelines.canvasId, canvasId)).orderBy(t.guidelines.name),
+    db
+      .select(componentColumns)
+      .from(t.components)
+      .where(eq(t.components.canvasId, canvasId))
+      .orderBy(t.components.name),
+    db
+      .select()
+      .from(t.designTokens)
+      .where(eq(t.designTokens.canvasId, canvasId))
+      .orderBy(t.designTokens.order, t.designTokens.name),
+    db.select().from(t.canvasMembers).where(eq(t.canvasMembers.canvasId, canvasId)).orderBy(t.canvasMembers.addedAt),
   ])
 
-  const canvases: Canvas[] = canvasRows.map((c) => ({
+  if (!c) return undefined
+  const canvas: Canvas = {
     id: c.id,
     name: c.name,
     pages: c.pages ?? undefined,
     ...(c.guides?.length ? { guides: c.guides } : {}),
+    ...(c.printColors?.length ? { printColors: c.printColors } : {}),
     ...(c.tokenThemes?.length ? { tokenThemes: c.tokenThemes } : {}),
+    ...(!c.decisionCaptureEnabled ? { decisionCaptureEnabled: false } : {}),
     ownerId: c.ownerId ?? undefined,
     /* 'view' / 'comment' / 'edit'; null and anything unknown read as private */
     linkAccess: storedLinkAccess(c.linkAccess),
@@ -1574,74 +2277,43 @@ export async function hydrate(): Promise<Hydrated> {
     ...(isCommunityCategory(c.category) ? { category: c.category } : {}),
     ...(c.copyCount ? { copyCount: c.copyCount } : {}),
     ...(c.workspaceId ? { workspaceId: c.workspaceId } : {}),
+    ...(c.workspaceId && c.folderId ? { folderId: c.folderId } : {}),
+    ...(c.frameStore === 'actor' ? { frameStore: 'actor' as const } : {}),
+    ...(c.thumbnailFrameId ? { thumbnailFrameId: c.thumbnailFrameId } : {}),
+    ...(c.previewFrameId != null ? { previewFrameId: c.previewFrameId } : {}),
     createdAt: c.createdAt,
     updatedAt: c.updatedAt,
     frames: [],
-  }))
-  const byId = new Map(canvases.map((c) => [c.id, c]))
+  }
   for (const m of memberRows) {
-    const c = byId.get(m.canvasId)
-    if (c) (c.memberIds ??= []).push(m.userId)
+    ;(canvas.memberIds ??= []).push(m.userId)
+    if (m.role === 'view' || m.role === 'comment') canvas.memberRoles = { ...canvas.memberRoles, [m.userId]: m.role }
   }
   for (const f of frameRows) {
-    const frame = {
-      ...f,
-      pageId: f.pageId ?? undefined,
-      demo: f.demo ?? undefined,
-      hidden: f.hidden ?? undefined,
-      locked: f.locked ?? undefined,
-      z: f.z ?? undefined,
-      rotation: f.rotation ?? undefined,
-    } as Frame
+    /* rows written before shared/frameFields.ts `frameRowFields` may hold false or a turn of 0 */
+    const frame = normalizeFrameFields(f) as Frame
     unloadHtml(frame)
-    byId.get(f.canvasId)?.frames.push(frame)
+    canvas.frames.push(frame)
   }
-  for (const c of canvases) c.frames.sort(byStack)
-  for (const r of referenceRows) {
-    const c = byId.get(r.canvasId)
-    if (!c) continue
-    ;(c.references ??= []).push({
-      id: r.id,
-      frameId: r.frameId,
-      title: r.title,
-      html: r.html,
-      width: r.width,
-      height: r.height,
-      pinnedBy: r.pinnedBy,
-      pinnedAt: r.pinnedAt,
-    })
-  }
-  /* oldest first, as bumpRevision keeps them */
-  const histories = new Map<string, ComponentSnapshot[]>()
-  for (const { canvasId, componentId, renderRev, ...kept } of revisionRowsStored) {
-    const entry: ComponentSnapshot = renderRev == null ? kept : { ...kept, renderRev }
-    const key = componentKey(canvasId, componentId)
-    const history = histories.get(key)
-    if (history) history.push(entry)
-    else histories.set(key, [entry])
-  }
-  revisionsFiled.clear()
+  canvas.frames.sort(byStack)
+  /* canvas-actors: its frames come from their rows like any other; the actor is read on load */
+  noteActorCanvases([canvas])
   for (const row of componentRows) {
-    const c = byId.get(row.canvasId)
-    if (!c) continue
-    const { canvasId: _canvasId, code, source, status, deletedAt, deletedBy, renderRev, ...def } = row
-    const history = (histories.get(componentKey(row.canvasId, row.id)) ?? []).slice(-MAX_COMPONENT_HISTORY)
-    noteRevisionsFiled(row.canvasId, row.id, history)
+    const { canvasId: _canvasId, code, source, communityOrigin, status, deletedAt, deletedBy, renderRev, ...def } = row
     const read: ComponentDef = {
       ...def,
       ...(renderRev != null && renderRev < def.rev ? { renderRev } : {}),
-      history,
+      history: [],
       ...(code ? { code } : {}),
       ...(source ? { source } : {}),
+      ...(communityOrigin ? { communityOrigin } : {}),
       ...(status === 'deleted' ? { status, deletedAt: deletedAt ?? def.updatedAt, deletedBy: deletedBy ?? '' } : {}),
     }
     storedDefs.add(read)
-    ;(c.components ??= []).push(read)
+    ;(canvas.components ??= []).push(read)
   }
   for (const g of guidelineRows) {
-    const c = byId.get(g.canvasId)
-    if (!c) continue
-    ;(c.guidelines ??= []).push({
+    ;(canvas.guidelines ??= []).push({
       name: g.name,
       markdown: g.markdown,
       ...(g.title != null ? { title: g.title } : {}),
@@ -1653,9 +2325,7 @@ export async function hydrate(): Promise<Hydrated> {
     })
   }
   for (const row of tokenRows) {
-    const c = byId.get(row.canvasId)
-    if (!c) continue
-    ;(c.tokens ??= []).push({
+    ;(canvas.tokens ??= []).push({
       name: row.name,
       type: row.type as TokenType,
       value: row.value,
@@ -1666,153 +2336,47 @@ export async function hydrate(): Promise<Hydrated> {
       updatedBy: row.updatedBy,
     })
   }
+  return canvas
+}
 
-  const now = Date.now()
-  const interruptedReason = 'The agent stopped before finishing. Retry when you are ready.'
-  const tasks = new Map<string, AgentTask[]>()
-  for (const row of taskRows) {
-    const list = tasks.get(row.canvasId) ?? []
-    /* A task still open across a restart belongs to an agent that's gone.
-       Ordinary status tasks close; claimed board cards pause in a visible
-       failed state and require a human retry. */
-    const isOpenCard = row.queuedBy != null && row.endedAt == null
-    /* the cap bounds history, never open work: an unfinished card older than
-       the newest hundred rows still belongs on the board (same rule as
-       actions.trimTaskLog keeps in memory) */
-    if (list.length >= LOG_CAP && !isOpenCard) continue
-    const endedAt = isOpenCard ? undefined : (row.endedAt ?? now)
-    const interruptedCard = isOpenCard && !!row.agentName
-    const failedAt = row.failedAt ?? (interruptedCard ? now : undefined)
-    const failureReason = row.failureReason ?? (interruptedCard ? interruptedReason : undefined)
-    if (row.endedAt == null && !isOpenCard) swallow(db.update(t.tasks).set({ endedAt }).where(eq(t.tasks.id, row.id)))
-    if (interruptedCard && row.failedAt == null) {
-      swallow(db.update(t.tasks).set({ failedAt, failureReason }).where(eq(t.tasks.id, row.id)))
-    }
-    list.push({
-      id: row.id,
-      agentName: row.agentName,
-      ...(row.agentKey != null ? { agentKey: row.agentKey } : {}),
-      ...(row.owner != null ? { owner: row.owner } : {}),
-      color: row.color,
-      status: row.status,
-      startedAt: row.startedAt,
-      ...(endedAt !== undefined ? { endedAt } : {}),
-      ...(row.auto ? { auto: true } : {}),
-      ...(row.queuedBy != null ? { queuedBy: row.queuedBy } : {}),
-      ...(row.queuedByUserId != null ? { queuedByUserId: row.queuedByUserId } : {}),
-      ...(row.claimedAt != null ? { claimedAt: row.claimedAt } : {}),
-      ...(failedAt !== undefined ? { failedAt } : {}),
-      ...(failureReason !== undefined ? { failureReason } : {}),
-      ...(row.pipeline ? { pipeline: row.pipeline.split(',').filter(Boolean) } : {}),
-      ...(row.stage != null ? { stage: row.stage } : {}),
-      ...(row.attachments ? { attachments: row.attachments.split(',').filter(Boolean) } : {}),
-      ...repoCardFields(row.kind, row.payload),
-      ...scopeField(row.scope),
-      ...(row.frameIds ? { frameIds: row.frameIds.split(',').filter(Boolean) } : {}),
-      ...runnerField(row.runner),
-      ...(row.reply != null ? { reply: row.reply } : {}),
-    })
-    tasks.set(row.canvasId, list)
-  }
+/** The canvas a frame is on, from its row: for a route or tool that names a frame of a canvas
+ *  that is not in memory (`store.openFrame`). */
+export async function frameCanvasId(frameId: string): Promise<string | undefined> {
+  const [row] = await db.select({ canvasId: t.frames.canvasId }).from(t.frames).where(eq(t.frames.id, frameId))
+  return row?.canvasId
+}
 
-  const feedback = new Map<string, TaskFeedback[]>()
-  for (const row of feedbackRows) {
-    const list = feedback.get(row.canvasId) ?? []
-    if (list.length >= LOG_CAP) continue
-    /* only resident runs are in-process; feedback claimed by an outside MCP
-       agent may still be in flight elsewhere, so it is left alone. The claim
-       records which it was, since a custom agent may share an outside agent's
-       name; a claim from before that record could only be a built-in's */
-    const interrupted =
-      (row.claimedByResident ?? roleByAgentName(row.claimedBy ?? undefined, AGENT_ROLES) != null) &&
-      row.deliveredAt != null &&
-      row.completedAt == null &&
-      row.failedAt == null
-    const failedAt = row.failedAt ?? (interrupted ? now : undefined)
-    const failureReason = row.failureReason ?? (interrupted ? interruptedReason : undefined)
-    if (interrupted) swallow(db.update(t.feedback).set({ failedAt, failureReason }).where(eq(t.feedback.id, row.id)))
-    list.push({
-      id: row.id,
-      taskId: row.taskId,
-      canvasId: row.canvasId,
-      agentName: row.agentName,
-      ...(row.targetAgent != null ? { targetAgent: row.targetAgent } : {}),
-      from: row.fromName,
-      ...(row.fromUserId != null ? { fromUserId: row.fromUserId } : {}),
-      ...runnerField(row.runner),
-      text: row.text,
-      at: row.at,
-      ...(row.deliveredAt != null ? { deliveredAt: row.deliveredAt } : {}),
-      ...(row.claimedBy != null ? { claimedBy: row.claimedBy } : {}),
-      ...(row.claimedByResident != null ? { claimedByResident: row.claimedByResident } : {}),
-      ...(row.completedAt != null ? { completedAt: row.completedAt } : {}),
-      ...(failedAt !== undefined ? { failedAt } : {}),
-      ...(failureReason !== undefined ? { failureReason } : {}),
-      ...(row.reply != null ? { reply: row.reply } : {}),
-    })
-    feedback.set(row.canvasId, list)
-  }
+/** Is a write of this canvas's rows queued, in flight or given up (its canvas row, frames,
+ *  versions, components, tokens, guidelines...)? Then memory holds what the tables do not, and
+ *  the canvas stays in memory (`store.evictIdle`). */
+export function canvasWritesPending(canvas: Canvas): boolean {
+  if (hasRowWrites(canvas.id) || hasVersionWrites(canvas.id)) return true
+  for (const of of frameDeletes.values()) if (of === canvas.id) return true
+  return componentWritePending(canvas.id) || canvas.frames.some((frame) => frameWritePending(frame.id))
+}
 
-  const comments = new Map<string, ElementComment[]>()
-  const legacyCommentSelectors = new Map<string, string>()
-  for (const row of commentRows) {
-    const list = comments.get(row.canvasId) ?? []
-    if (list.length >= LOG_CAP) continue
-    if (row.elementId == null && row.frameId != null && row.selector && row.selector !== 'body') {
-      legacyCommentSelectors.set(row.id, row.selector)
-    }
-    const interrupted = row.claimedBy != null && row.resolvedAt == null && row.failedAt == null
-    const failedAt = row.failedAt ?? (interrupted ? now : undefined)
-    const failureReason = row.failureReason ?? (interrupted ? interruptedReason : undefined)
-    if (interrupted) swallow(db.update(t.comments).set({ failedAt, failureReason }).where(eq(t.comments.id, row.id)))
-    list.push({
-      id: row.id,
-      canvasId: row.canvasId,
-      ...(row.frameId != null ? { frameId: row.frameId } : {}),
-      ...(row.elementId != null ? { elementId: row.elementId } : {}),
-      ...(row.elementOrigin != null ? { elementOrigin: row.elementOrigin } : {}),
-      snippet: row.snippet,
-      ...(row.pageId != null ? { pageId: row.pageId } : {}),
-      ...(row.x != null ? { x: row.x } : {}),
-      ...(row.y != null ? { y: row.y } : {}),
-      from: row.fromName,
-      ...(row.fromUserId != null ? { fromUserId: row.fromUserId } : {}),
-      text: row.text,
-      at: row.at,
-      ...(row.forAgent ? { forAgent: true } : {}),
-      ...(row.targetAgent != null ? { targetAgent: row.targetAgent } : {}),
-      ...(row.claimedBy != null ? { claimedBy: row.claimedBy } : {}),
-      ...(row.claimedAt != null ? { claimedAt: row.claimedAt } : {}),
-      ...(failedAt !== undefined ? { failedAt } : {}),
-      ...(failureReason !== undefined ? { failureReason } : {}),
-      ...(row.resolvedBy != null ? { resolvedBy: row.resolvedBy } : {}),
-      ...(row.resolvedAt != null ? { resolvedAt: row.resolvedAt } : {}),
-      ...(row.parentId != null ? { parentId: row.parentId } : {}),
-    })
-    comments.set(row.canvasId, list)
-  }
-
-  const activity = new Map<string, ActivityItem[]>()
-  for (const row of activityRows) {
-    const list = activity.get(row.canvasId) ?? []
-    if (list.length >= LOG_CAP) continue
-    list.push({
-      id: row.id,
-      actorName: row.actorName,
-      actorKind: row.actorKind as ActivityItem['actorKind'],
-      actorColor: row.actorColor,
-      message: row.message,
-      frameId: row.frameId ?? undefined,
-      at: row.at,
-    })
-    activity.set(row.canvasId, list)
-  }
-
-  const decisions = new Map<string, DesignDecision[]>()
-  for (const row of decisionRows) {
-    const list = decisions.get(row.canvasId) ?? []
-    if (list.length >= LOG_CAP) continue
-    list.push({
+/** A canvas's newest `LOG_CAP` decisions and proposals, newest first, after the writes still on
+ *  their way to the table: read when the canvas opens (server/actions/memory.ts `memoryLogsGate`). */
+export async function readMemoryLogs(
+  canvasId: string,
+): Promise<{ decisions: DesignDecision[]; proposals: MemoryProposal[] }> {
+  await Promise.all([pendingRowWrites(canvasId, t.decisions), pendingRowWrites(canvasId, t.memoryProposals)])
+  const [decisionRows, proposalRows] = await Promise.all([
+    db
+      .select()
+      .from(t.decisions)
+      .where(eq(t.decisions.canvasId, canvasId))
+      .orderBy(desc(t.decisions.at))
+      .limit(LOG_CAP),
+    db
+      .select()
+      .from(t.memoryProposals)
+      .where(eq(t.memoryProposals.canvasId, canvasId))
+      .orderBy(desc(t.memoryProposals.at))
+      .limit(LOG_CAP),
+  ])
+  return {
+    decisions: decisionRows.map((row) => ({
       id: row.id,
       text: row.text,
       ...(row.summary != null ? { summary: row.summary } : {}),
@@ -1822,15 +2386,8 @@ export async function hydrate(): Promise<Hydrated> {
       ...(row.agentName != null ? { agentName: row.agentName } : {}),
       at: row.at,
       ...(row.distilledAt != null ? { distilledAt: row.distilledAt } : {}),
-    })
-    decisions.set(row.canvasId, list)
-  }
-
-  const proposals = new Map<string, MemoryProposal[]>()
-  for (const row of proposalRows) {
-    const list = proposals.get(row.canvasId) ?? []
-    if (list.length >= LOG_CAP) continue
-    list.push({
+    })),
+    proposals: proposalRows.map((row) => ({
       id: row.id,
       guideName: row.guideName,
       ...(row.guideTitle != null ? { guideTitle: row.guideTitle } : {}),
@@ -1841,23 +2398,34 @@ export async function hydrate(): Promise<Hydrated> {
       status: row.status as MemoryProposal['status'],
       ...(row.resolvedBy != null ? { resolvedBy: row.resolvedBy } : {}),
       ...(row.resolvedAt != null ? { resolvedAt: row.resolvedAt } : {}),
-    })
-    proposals.set(row.canvasId, list)
+    })),
   }
+}
 
-  const scopedGuidelines = toScopedGuidelines(scopedGuidelineRows)
-
+/** Is a decision or proposal write of the canvas on its way, or given up (memory holds what the
+ *  row lacks)? The ids given up, to save again from memory. */
+export function memoryLogWrites(canvasId: string): {
+  pending: boolean
+  lost: { decisions: string[]; proposals: string[] }
+} {
   return {
-    canvases,
-    tasks,
-    feedback,
-    comments,
-    legacyCommentSelectors,
-    activity,
-    decisions,
-    proposals,
-    scopedGuidelines,
+    pending: hasRowWrites(canvasId, t.decisions, t.memoryProposals),
+    lost: { decisions: lostRowIds(canvasId, t.decisions), proposals: lostRowIds(canvasId, t.memoryProposals) },
   }
+}
+
+/** How many style guides each of these canvases has, from the table: for a list whose canvases
+ *  are not all in memory (a canvas leaves memory only once its writes have landed). */
+export async function guidelineCounts(canvasIds: readonly string[]): Promise<Map<string, number>> {
+  const counts = new Map<string, number>()
+  if (!canvasIds.length) return counts
+  const rows = await db
+    .select({ canvasId: t.guidelines.canvasId, n: sql<number>`count(*)::int` })
+    .from(t.guidelines)
+    .where(inArray(t.guidelines.canvasId, [...canvasIds]))
+    .groupBy(t.guidelines.canvasId)
+  for (const row of rows) counts.set(row.canvasId, Number(row.n))
+  return counts
 }
 
 /** One-time import of the pre-DB data/store.json so existing canvases survive. */
@@ -1875,9 +2443,75 @@ export async function importLegacyJson(): Promise<Canvas[] | null> {
       .insert(t.canvases)
       .values({ id: c.id, name: c.name, createdAt: c.createdAt, updatedAt: c.updatedAt })
       .onConflictDoNothing()
-    for (const f of c.frames) await writeFrame(f)
+    for (const f of c.frames) await frameQueue.writeFrame(f)
   }
   fs.renameSync(file, `${file}.imported`)
   console.log(`[db] imported ${parsed.length} canvas(es) from legacy store.json`)
   return parsed
+}
+
+/** canvas-actors: make a canvas's frames rows match what its actor holds (the
+ *  actor is the authority). A missing or older row is written, a row for a
+ *  frame the actor does not hold is dropped. `frames` are the ones read whole,
+ *  `heldIds` every frame the actor holds (by default the ones read). `rows` is
+ *  what the rows said, as the store held them. Best effort: a failure is
+ *  logged and returns false, and the next load tries again. */
+export async function alignActorFrameRows(
+  canvasId: string,
+  frames: readonly Frame[],
+  rows: readonly { id: string; updatedAt: number }[],
+  heldIds: readonly string[] = frames.map((frame) => frame.id),
+): Promise<boolean> {
+  const versions = new Map(rows.map((row) => [row.id, row.updatedAt]))
+  const stale = frames.filter((frame) => versions.get(frame.id) !== frame.updatedAt)
+  const held = new Set(heldIds)
+  const orphans = rows.filter((row) => !held.has(row.id)).map((row) => row.id)
+  if (!stale.length && !orphans.length) return true
+  try {
+    await db.transaction(async (tx) => {
+      for (const frame of stale) {
+        const loaded = htmlLoaded(frame)
+        const row = { ...frameRow(frame, ''), assetRefsPending: loaded ? null : true }
+        const { id: _id, createdAt: _createdAt, ...set } = row
+        await tx.insert(t.frames).values(row).onConflictDoUpdate({ target: t.frames.id, set })
+        if (loaded) await syncAssetRefs(frame, frame.html, tx)
+      }
+      if (orphans.length)
+        await tx.delete(t.frames).where(and(eq(t.frames.canvasId, canvasId), inArray(t.frames.id, orphans)))
+    })
+    // A metadata-only open queues the ordinary unloaded-frame refs repair once
+    // the store holds the reconciled membership (store.fillFromActor).
+    if (orphans.length) await db.delete(t.assetRefs).where(inArray(t.assetRefs.frameId, orphans))
+    return true
+  } catch (error) {
+    console.error('[canvas actors] could not align frame rows', canvasId, error)
+    return false
+  }
+}
+
+/** A deleted canvas on an actor: its actor drops the frames (durably noted,
+ *  so a restart finishes the job); deleteCanvas drops its rows here. */
+function destroyOnActor(canvasId: string) {
+  /* noted first, so a restart before the actor confirms still finishes the job */
+  const noted = db
+    .insert(t.actorCleanups)
+    .values({ canvasId, createdAt: Date.now() })
+    .onConflictDoNothing()
+    .catch((error: unknown) => console.error('[db] could not note an actor cleanup', canvasId, error))
+  const frameIds = destroyActorCanvas(canvasId, () => {
+    swallow(noted.then(() => db.delete(t.actorCleanups).where(eq(t.actorCleanups.canvasId, canvasId))))
+  })
+  /* a debounced row write must not put a frame of the deleted canvas back */
+  for (const frameId of frameIds) frameQueue.cancel(frameId)
+  /* by ID too: a canvas from before its frames had rows here has none for deleteCanvas to find */
+  if (frameIds.length) swallow(db.delete(t.assetRefs).where(inArray(t.assetRefs.frameId, frameIds)))
+}
+
+/** canvas-actors: finish the actor deletions a restart interrupted (boot, with DURABLE_ACTORS_CONTROL_PLANE_URL set). */
+export async function resumeActorCleanups(): Promise<void> {
+  const rows = await db.select({ canvasId: t.actorCleanups.canvasId }).from(t.actorCleanups)
+  resumeActorDestroys(
+    rows.map((row) => row.canvasId),
+    (canvasId) => swallow(db.delete(t.actorCleanups).where(eq(t.actorCleanups.canvasId, canvasId))),
+  )
 }

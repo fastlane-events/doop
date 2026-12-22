@@ -16,19 +16,27 @@ export const models: Catalog['models'] = {
   addConnection: 'Adicionar um agente',
   noConnections: 'Nada conectado ainda. Conecte uma abaixo e o Doop Agent roda nela.',
   chatgptShort: 'Sua assinatura do ChatGPT',
+  chatgptSignedOut: 'Desconectado — a OpenAI encerrou este login. Reconecte para usar de novo.',
+  reconnect: 'Reconectar',
+  mistralSubName: 'Le Chat (Mistral)',
+  mistralSubShort: 'Sua assinatura da Mistral — sem chave de API',
+  mistralSubSignedOut: 'Desconectado — a Mistral encerrou este login. Reconecte para usar de novo.',
   openaiKeyShort: 'Pague por token',
   openrouterKeyShort: 'Kimi, Qwen, GLM, DeepSeek e mais',
   geminiKeyShort: 'Gemini, mais imagens com Nano Banana',
   deepseekKeyShort: 'DeepSeek V4, com a sua própria chave',
   kimiKeyShort: 'Kimi K3, com a sua própria chave',
   kimiCodeShort: 'Sua assinatura do Kimi, com uma chave do Kimi Code',
+  mistralKeyShort: 'Mistral Large 4, com a sua própria chave',
   claudeKeyShort: 'Pague por token, roda no servidor do Doop',
   claudePlanShort: 'Sua assinatura do Claude, neste computador',
+  /* de um app de desktop que também roda na chave de API ou no provedor do Claude Code */
+  claudePlanAnyLoginShort: 'Sua assinatura do Claude ou chave de API, neste computador',
   downloadShort: 'Baixar o app',
   desktopOnly: 'Só no app de desktop',
   claudeCodeSettings: 'Configurações do Claude Code…',
   claudeCodeTitle: 'Claude Code',
-  claudeCodeLede: 'Qual Claude Code o Doop roda neste computador, e o modelo que ele pede.',
+  claudeCodeLede: 'Qual Claude Code o Doop roda neste computador, como ele faz login, e o modelo que ele pede.',
   claudeCodeWhich: 'Qual Claude Code',
   pinTitle: 'Fixar um modelo',
   pinLede: 'Um id de modelo exato no lugar do alias. Escolher um alias de novo desfaz.',
@@ -90,6 +98,8 @@ export const models: Catalog['models'] = {
   kimiKeyTitle: 'Chave de API do Kimi',
   kimiCodeTitle: 'Plano Kimi Code',
   kimiCodePlaceholder: 'Chave do console do Kimi Code',
+  mistralKeyTitle: 'Chave de API da Mistral',
+  mistralKeyPlaceholder: 'Chave do console da Mistral (La Plateforme)',
   claudeKeyTitle: 'Chave de API do Claude',
 
   /* LocalClaude */
@@ -102,6 +112,18 @@ export const models: Catalog['models'] = {
   planDesktopOnline: 'Roda no seu app desktop · online',
   planDesktopOffline: 'Roda no seu app desktop · offline — as tarefas esperam até ele voltar',
   planModelOnDesktop: 'Troque o modelo no app desktop',
+  cliAgentShort: '{agent} neste computador, com os provedores que ele já usa',
+  cliAgentOnlyDoopTools:
+    'As tarefas recebem só as ferramentas de canvas do Doop: o {agent} não tem acesso aos seus arquivos nem ao terminal. Os provedores e logins dele ficam neste computador.',
+  cliAgentUpdateDoop: 'Atualize o app desktop do Doop para conectar o {agent}.',
+  cliAgentNotFound: 'O {agent} não foi encontrado neste computador. Instale e clique em Atualizar.',
+  cliAgentOutdated:
+    'O {agent} {version} é mais antigo que a versão {min} de que o Doop precisa. Atualize-o em um terminal e clique em Atualizar.',
+  cliAgentVersion: '{agent} {version}',
+  cliAgentDefaultModel: 'Padrão do {agent}',
+  cliAgentDefaultModelBlurb: 'O modelo que estiver configurado no seu {agent}.',
+  cliAgentInstallToConnect: 'Instale o {agent} neste computador primeiro.',
+  cliAgentUpdateToConnect: 'Atualize o {agent} neste computador primeiro.',
   claudeDefaultModel: 'Padrão do Claude Code',
   claudeFableBlurb: 'O Fable mais recente que o seu Claude Code conhece — para as tarefas mais difíceis e longas.',
   claudeOpusBlurb: 'O Opus mais recente — para layouts complexos e trabalho exigente de design ou código.',
@@ -143,16 +165,34 @@ export const models: Catalog['models'] = {
   chooseCli: 'Escolher…',
   useDefault: 'Usar o padrão',
   installGuide: 'Guia de instalação',
+  /* o que paga as tarefas do Plano, ao lado de "Este computador" */
+  loginApiKey: 'Chave de API',
+  loginGateway: 'Gateway',
+  loginToken: 'Token de acesso',
+  loginBedrock: 'Amazon Bedrock',
+  loginVertex: 'Google Vertex AI',
+  loginFoundry: 'Microsoft Foundry',
+  loginAnthropicAws: 'Anthropic na AWS',
+  loginAnthropicGoogleCloud: 'Anthropic no Google Cloud',
+  loginMantle: 'Mantle',
+  loginProvider: 'Provedor de nuvem',
+  loginTitle: 'Login',
+  subscriptionOnly: 'Só a assinatura do Claude',
+  subscriptionOnlyHint:
+    'Nunca cobrar uma chave de API, gateway ou provedor de nuvem configurado no Claude Code. As tarefas rodam na sua assinatura do Claude, ou não rodam.',
   working: 'Trabalhando…',
   lastTaskFailed: 'A última tarefa falhou',
 
   /* ImageModelCard */
   imageNeedsOpenai:
-    'Precisa de uma assinatura do ChatGPT ou de uma chave de API da OpenAI conectada acima (ou de uma chave do servidor).',
+    'Precisa de uma assinatura do ChatGPT ou de uma chave de API da OpenAI conectada acima, ou de um provedor personalizado que o ofereça (ou de uma chave do servidor).',
   imageNeedsOpenaiKey:
-    'Precisa de uma chave de API da OpenAI conectada acima. Uma assinatura do ChatGPT não pode escolher o modelo de imagem.',
-  imageNeedsGemini: 'Precisa de uma chave de API do Gemini conectada acima (ou de uma chave do servidor).',
-  imageNeedsArk: 'Não configurado neste servidor (o operador define ARK_API_KEY).',
+    'Precisa de uma chave de API da OpenAI ou de um provedor personalizado que o ofereça. Uma assinatura do ChatGPT não pode escolher o modelo de imagem.',
+  imageNeedsGemini:
+    'Precisa de uma chave de API do Gemini conectada acima, ou de um provedor personalizado que o ofereça (ou de uma chave do servidor).',
+  imageNeedsArk:
+    'Precisa de um provedor personalizado que o ofereça, ou de uma chave do servidor (o operador define ARK_API_KEY).',
+  imageVia: 'Desenha pelo {name}, seu provedor personalizado.',
   imageGptBlurb: 'O ChatGPT escolhe o modelo (hoje o GPT Image 2). Também funciona com uma chave de API da OpenAI.',
   imageFamilyChatgpt: 'GPT Image pela assinatura do ChatGPT',
   imageFamilyApi: 'GPT Image API',
@@ -166,6 +206,9 @@ export const models: Catalog['models'] = {
   imageNanoBananaBlurb: 'O modelo de imagem do Google — cenas fotorrealistas, edição, 4K.',
   imageSeedreamProBlurb: 'O melhor modelo de imagem da ByteDance — qualidade rica, quase pictórica.',
   imageSeedreamLiteBlurb: 'Versão mais rápida e barata do Seedream.',
+  imageOwnTitle: 'Seu próprio provedor de imagens',
+  imageOwnShort: 'Qualquer endpoint com a OpenAI Images API',
+  imageOwnAction: 'Adicionar',
   imageModelTitle: 'Modelo de imagem',
 
   customRowTitle: 'Provedor personalizado',
@@ -205,6 +248,18 @@ export const models: Catalog['models'] = {
   customAddModel: 'Adicionar modelo',
   customModelsHint:
     'Cada modelo aparece sob este provedor no seletor de modelos. Ative Vê imagens só para modelos que aceitam imagens: o agente revisa seus designs por capturas de tela.',
+  customImageModels: 'Modelos de imagem',
+  customImageModelsHint:
+    'Os modelos de imagem do Doop que este endpoint oferece pela sua Images API (/images/generations). Cada um marcado pode ser escolhido em Modelo de imagem. Se o endpoint conhece um modelo por outro id, digite esse id.',
+  customImageModelId: 'Id de {name} neste endpoint',
+  customImageTitle: 'Provedor de imagens',
+  customImageLede:
+    'Conecte qualquer endpoint que ofereça os modelos de imagem do Doop pela OpenAI Images API: um gateway, um revendedor ou modelos que você hospeda. A chave fica guardada criptografada no servidor e nunca é mostrada de novo.',
+  customBaseUrlImagesHint: 'O Doop acrescenta /images/generations a ela.',
+  customChatModelsOptional: 'Modelos de chat (opcional)',
+  customImagesBadge: 'Imagens',
+  customDraws: 'Desenha {models}',
+  customAlsoDraws: '{host} · também desenha {models}',
   customAdvanced: 'Avançado',
   customHeaders: 'Cabeçalhos extras',
   customHeadersHint: 'Um por linha, como Nome: valor. Guardados criptografados.',
@@ -220,4 +275,6 @@ export const models: Catalog['models'] = {
   customTestPassed: '{model} respondeu com uma chamada de ferramenta. Pronto para usar.',
   customSave: 'Salvar',
   customAdd: 'Adicionar provedor',
+  cliAgentUnknownVersion:
+    'O Doop encontrou o {agent}, mas não conseguiu ler a versão. Verifique se há atualizações do app desktop do Doop e clique em Atualizar.',
 }

@@ -2,7 +2,6 @@ import { randomUUID, createHmac } from 'node:crypto'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { stubEnv, unstubAllEnvs } from './envStub.ts'
 import { eq } from 'drizzle-orm'
-import type { drizzle as pgliteDrizzle } from 'drizzle-orm/pglite'
 import express from 'express'
 import type { Server } from 'node:http'
 import { db } from '../server/db/index.ts'
@@ -19,10 +18,11 @@ import { consumeResidentTask } from '../server/allowance.ts'
 import { isBanned } from '../server/auth.ts'
 
 vi.mock('../server/db/index.ts', async () => {
-  const { PGlite } = await import('@electric-sql/pglite')
+  // Real Postgres semantics, without starting a model or hitting Slack.
+  const { migratedPglite } = await import('./support/pgliteSnapshot.ts')
   const { drizzle } = await import('drizzle-orm/pglite')
   const schema = await import('../server/db/schema.ts')
-  return { db: drizzle(new PGlite(), { schema }) }
+  return { db: drizzle(await migratedPglite(), { schema }) }
 })
 vi.mock('../server/resident.ts', () => ({ onFeedback: vi.fn() }))
 vi.mock('../server/auth.ts', () => ({ isBanned: vi.fn().mockResolvedValue(false) }))
@@ -84,9 +84,6 @@ function eventBody(overrides: Record<string, unknown> = {}) {
 }
 
 beforeAll(async () => {
-  // Real Postgres semantics, without starting a model or hitting Slack.
-  const { migrate } = await import('drizzle-orm/pglite/migrator')
-  await migrate(db as unknown as ReturnType<typeof pgliteDrizzle>, { migrationsFolder: 'server/db/migrations' })
   const app = express()
   app.use('/webhooks/slack', slackWebhookRouter())
   webhookServer = app.listen(0)
@@ -263,8 +260,8 @@ describe('design jobs', () => {
     expect(row.reported).toBe(false)
     const frame = store.createFrame(row.canvasId!, { name: 'Checkout', html: '<h1>Hi</h1>' }, 'tester')!
     const unrelated = store.createFrame(row.canvasId!, { name: 'Private notes', html: '<p>mine</p>' }, 'tester')!
-    actions.getTasks(row.canvasId!).find((task) => task.id === row.taskId)!.frameIds = [frame.id]
-    actions.completeCard(row.canvasId!, row.taskId!)
+    ;(await actions.task(row.canvasId!, row.taskId!))!.frameIds = [frame.id]
+    await actions.completeCard(row.canvasId!, row.taskId!)
     await tickSlack()
     expect((await session()).status).toBe('complete')
     expect((await session()).reported).toBe(true)
@@ -282,7 +279,7 @@ describe('design jobs', () => {
     await tickSlack()
     const row = await session()
     store.createFrame(row.canvasId!, { name: 'Unrelated', html: '<p>mine</p>' }, 'tester')
-    actions.completeCard(row.canvasId!, row.taskId!)
+    await actions.completeCard(row.canvasId!, row.taskId!)
     await tickSlack()
     const result = sent.filter((request) => request.method === 'chat.postMessage').at(-1)!
     expect(JSON.stringify(result.body.blocks)).not.toContain('/i/')
@@ -311,7 +308,7 @@ describe('design jobs', () => {
       return working(url, options)
     })
     const second = await session()
-    actions.completeCard(second.canvasId!, second.taskId!)
+    await actions.completeCard(second.canvasId!, second.taskId!)
     await tickSlack()
     expect((await session()).status).toBe('complete')
     expect((await session()).reported).toBe(true)
@@ -360,12 +357,13 @@ describe('design jobs', () => {
     expect(await db.select().from(slackSessions)).toHaveLength(0)
   })
 
-  it('queues a follow-up mention in the same thread on the same canvas', async () => {
+  it.each(['open', 'evicted'])('queues a follow-up mention on the same %s canvas', async (state) => {
     await receiveRequest(mention())
     await tickSlack()
     const first = await session()
-    actions.completeCard(first.canvasId!, first.taskId!)
+    await actions.completeCard(first.canvasId!, first.taskId!)
     await tickSlack()
+    if (state === 'evicted') store.canvases.delete(first.canvasId!)
     const followUpId = 'EvFOLLOWUP1'
     await receiveRequest(mention({ id: followUpId, text: `<@${botUserId}> make the button orange` }))
     await tickSlack()
@@ -430,7 +428,7 @@ describe('design jobs', () => {
     await tickSlack()
     expect((await session()).status).toBe('canceled')
     expect((await session()).reported).toBe(true)
-    expect(actions.getTasks(row.canvasId!).find((task) => task.id === row.taskId)?.failedAt).toBeTruthy()
+    expect((await actions.tasks(row.canvasId!)).find((task) => task.id === row.taskId)?.failedAt).toBeTruthy()
     const told = sent.filter((request) => request.method === 'chat.postMessage').at(-1)!
     expect(String(told.body.text)).toContain('suspended')
     const later = 'EvAFTERBAN'
@@ -448,7 +446,7 @@ describe('design jobs', () => {
     await tickSlack()
     const row = await session()
     expect(row.status).toBe('running')
-    const card = actions.getTasks(row.canvasId!).find((task) => task.id === row.taskId)!
+    const card = (await actions.tasks(row.canvasId!)).find((task) => task.id === row.taskId)!
     card.startedAt = twoHoursAgo
     await tickSlack()
     expect((await session()).status).toBe('failed')
@@ -503,7 +501,7 @@ describe('design jobs', () => {
     await tickSlack()
     await tickSlack()
     const row = await session()
-    actions.completeCard(row.canvasId!, row.taskId!)
+    await actions.completeCard(row.canvasId!, row.taskId!)
     const fetcher = vi.mocked(fetch)
     const working = fetcher.getMockImplementation()!
     fetcher.mockImplementation(async () => Response.json({ ok: false, error: 'fatal_error' }, { status: 503 }))
@@ -523,7 +521,7 @@ describe('design jobs', () => {
     await receiveRequest(mention())
     await tickSlack()
     const row = await session()
-    actions.failCard(row.canvasId!, row.taskId!, 'Model failed')
+    await actions.failCard(row.canvasId!, row.taskId!, 'Model failed')
     await tickSlack()
     expect((await session()).status).toBe('failed')
     expect((await session()).reported).toBe(true)

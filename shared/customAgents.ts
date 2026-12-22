@@ -9,18 +9,18 @@
  * works under in presence, tasks and comment threads) are fixed once it
  * exists: open work points at them. Everything else can change.
  */
-import { AGENT_ROLES, DEFAULT_ROLE_ID, mentionsFor, type AgentRole } from './agents.ts'
+import { AGENT_ROLES, DEFAULT_ROLE_ID, isJobWorker, mentionsFor, type AgentRole } from './agents.ts'
 
 export const MAX_CUSTOM_AGENTS = 20
 export const MAX_AGENT_NAME = 32
 export const MAX_AGENT_BLURB = 80
-export const MIN_AGENT_BRIEF = 20
+const MIN_AGENT_BRIEF = 20
 export const MAX_AGENT_BRIEF = 2000
 
 /** a lowercase word: a letter, then letters and digits */
 const HANDLE = /^[a-z][a-z0-9]{1,23}$/
 const COLOR = /^#[0-9a-f]{6}$/i
-// eslint-disable-next-line no-control-regex
+// oxlint-disable-next-line no-control-regex
 const CONTROL = /[\u0000-\u001f\u007f]/
 
 /** The swatches the editor offers; any #rrggbb is accepted. */
@@ -84,7 +84,7 @@ function handleTaken(handle: string): boolean {
 /** A name a built-in agent or a server job already works under. */
 function nameTaken(name: string): boolean {
   const key = name.toLowerCase()
-  return AGENT_ROLES.some((role) => role.name.toLowerCase() === key)
+  return isJobWorker(name) || AGENT_ROLES.some((role) => role.name.toLowerCase() === key)
 }
 
 /** A suggested handle for a name: its letters and digits, lowercased. */
@@ -121,7 +121,7 @@ function briefOf(raw: unknown): Parsed<string> {
 function colorOf(raw: unknown): Parsed<string> {
   return typeof raw === 'string' && COLOR.test(raw)
     ? { ok: true, value: raw.toUpperCase() }
-    : { ok: false, error: 'pick a colour' }
+    : { ok: false, error: 'pick a color' }
 }
 
 /** Check a new agent against the built-in team; the caller checks it against

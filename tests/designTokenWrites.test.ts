@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { stubEnv, unstubAllEnvs } from './envStub.ts'
 import type { Actor } from '../shared/types'
-import { TOKEN_BLOCK_ATTR } from '../shared/designTokens'
+import { DOOP_ATTR } from '../shared/doopAttrs.ts'
 
 /* Frame writes mirror into Postgres and broadcast; only the saved HTML and
    what the room is sent matter here. */
@@ -10,6 +10,8 @@ vi.mock('../server/db/persist.ts', () => ({
   saveTask: () => {},
   saveFeedback: () => {},
   saveComment: () => {},
+  readComments: async () => [],
+  hasOpenAgentComments: async () => false,
   saveActivity: () => {},
   saveDecision: () => {},
   saveProposal: () => {},
@@ -200,14 +202,14 @@ describe('design tokens on frame writes', () => {
     )
     /* what a mid-stream screenshot renders: the stored document, and what viewers are sent */
     const first = store.getFrame(frame.id)!.html
-    expect(first).toContain(`<head><style ${TOKEN_BLOCK_ATTR}>:root{--color-ink:#111}</style>`)
-    expect(sent.at(-1)?.html).toContain(TOKEN_BLOCK_ATTR)
+    expect(first).toContain(`<head><style ${DOOP_ATTR.tokens}>:root{--color-ink:#111}</style>`)
+    expect(sent.at(-1)?.html).toContain(DOOP_ATTR.tokens)
     actions.appendFrameHtml(frame.id, '<section style="padding:var(--spacing-4)">Hero</section>', agent)
     const second = store.getFrame(frame.id)!.html
-    expect(second.split(TOKEN_BLOCK_ATTR)).toHaveLength(2)
+    expect(second.split(DOOP_ATTR.tokens)).toHaveLength(2)
     expect(second).toContain('--spacing-4:16px')
     actions.appendFrameHtml(frame.id, '</body></html>', agent, { done: true })
-    expect(store.getFrame(frame.id)!.html.split(TOKEN_BLOCK_ATTR)).toHaveLength(2)
+    expect(store.getFrame(frame.id)!.html.split(DOOP_ATTR.tokens)).toHaveLength(2)
   })
 
   it('waits for a complete head or body tag before writing into a stream', () => {
@@ -218,7 +220,7 @@ describe('design tokens on frame writes', () => {
     expect(store.getFrame(frame.id)!.html).toBe('<!doctype html><ht')
     actions.appendFrameHtml(frame.id, 'ml><head></head><body style="color:var(--color-ink)">', agent)
     expect(store.getFrame(frame.id)!.html).toContain(
-      `<!doctype html><html><head><style ${TOKEN_BLOCK_ATTR}>:root{--color-ink:#111}</style></head>`,
+      `<!doctype html><html><head><style ${DOOP_ATTR.tokens}>:root{--color-ink:#111}</style></head>`,
     )
   })
 
@@ -230,14 +232,14 @@ describe('design tokens on frame writes', () => {
       start: true,
     })
     const first = store.getFrame(frame.id)!.html
-    expect(first.startsWith(`<style ${TOKEN_BLOCK_ATTR}>:root{--color-ink:#111}</style><style>h1`)).toBe(true)
-    expect(sent.at(-1)?.html).toContain(TOKEN_BLOCK_ATTR)
+    expect(first.startsWith(`<style ${DOOP_ATTR.tokens}>:root{--color-ink:#111}</style><style>h1`)).toBe(true)
+    expect(sent.at(-1)?.html).toContain(DOOP_ATTR.tokens)
     actions.appendFrameHtml(frame.id, '<p style="padding:var(--spacing-4)">Body</p>', agent)
     const second = store.getFrame(frame.id)!.html
-    expect(second.split(TOKEN_BLOCK_ATTR)).toHaveLength(2)
+    expect(second.split(DOOP_ATTR.tokens)).toHaveLength(2)
     expect(second).toContain('--spacing-4:16px')
     actions.appendFrameHtml(frame.id, '</section>', agent, { done: true })
-    expect(store.getFrame(frame.id)!.html.split(TOKEN_BLOCK_ATTR)).toHaveLength(2)
+    expect(store.getFrame(frame.id)!.html.split(DOOP_ATTR.tokens)).toHaveLength(2)
   })
 
   it('waits while a stream may still turn out to be a document', () => {
@@ -258,7 +260,7 @@ describe('design tokens on frame writes', () => {
       human,
     )
     const { html } = previewDocument(canvasId, def)
-    expect(html).toContain(TOKEN_BLOCK_ATTR)
+    expect(html).toContain(DOOP_ATTR.tokens)
     expect(html).toContain('--color-primary:var(--color-ink)')
   })
 
@@ -314,6 +316,33 @@ describe('design tokens on frame writes', () => {
     expect(store.getTokens(canvasId).some((t) => t.name === '--color-ink')).toBe(false)
   })
 
+  it('renames a whole batch in one pass over the frames, a swap included', () => {
+    const canvasId = setup()
+    /* a human write: an agent's create plays back as a reveal, which defers the broadcast */
+    const frame = actions.createFrame(
+      canvasId,
+      {
+        name: 'Swatch',
+        html: '<html><head></head><body style="color:var(--color-ink);margin:var(--spacing-4)"></body></html>',
+      },
+      human,
+    )!
+    sent.length = 0
+    actions.setTokens(
+      canvasId,
+      [
+        { name: '--color-ink', newName: '--swap' },
+        { name: '--spacing-4', newName: '--color-ink' },
+        { name: '--swap', newName: '--spacing-4' },
+      ],
+      human,
+    )
+    expect(store.getFrame(frame.id)!.html).toContain('color:var(--spacing-4);margin:var(--color-ink)')
+    expect(store.getTokens(canvasId).find((t) => t.name === '--color-primary')!.value).toBe('var(--spacing-4)')
+    /* three renames, one rewrite of the frame */
+    expect(sent.filter((m) => m.type === 'frame:updated' && m.frameId === frame.id)).toHaveLength(1)
+  })
+
   it('refuses bad input in-band and lands the rest of a batch', () => {
     const canvasId = setup()
     const results = actions.createTokens(
@@ -348,7 +377,7 @@ describe('design tokens on frame writes', () => {
     )!
     const results = actions.setTokens(canvasId, [{ name: '--spacing-4', delete: true }], human)!
     expect(results).toEqual([{ name: '--spacing-4', result: 'deleted' }])
-    expect(store.getFrame(frame.id)!.html).not.toContain(TOKEN_BLOCK_ATTR)
+    expect(store.getFrame(frame.id)!.html).not.toContain(DOOP_ATTR.tokens)
     expect(store.getFrame(frame.id)!.html).toContain('gap:var(--spacing-4)')
   })
 
@@ -384,7 +413,7 @@ describe('renames reach component definitions', () => {
   }
 
   it('gives every definition naming a renamed token a revision with the new name', () => {
-    const { canvasId, def } = withChip()
+    const { canvasId, def, screen } = withChip()
     sent.length = 0
     actions.setTokens(
       canvasId,
@@ -404,6 +433,10 @@ describe('renames reach component definitions', () => {
     expect(sent.filter((m) => m.type === 'component')).toHaveLength(2)
     /* the main names the new token as its definition does */
     expect(store.getFrame(after.mainFrameId!)!.html).toContain('padding:var(--space-4)')
+    /* the instance's mark moved through both revisions in the one pass: no override */
+    const html = store.getFrame(screen.id)!.html
+    expect(html).toContain(`data-doop-rev="${after.renderRev ?? after.rev}"`)
+    expect(html).not.toContain('data-doop-overrides')
   })
 
   it('follows a theme rename into a definition’s markup and rules', () => {

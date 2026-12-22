@@ -30,6 +30,7 @@
       window.seed = (canvas) => useStore.getState().setCanvas(canvas)
       window.selectFrame = (id) => useStore.getState().select(id)
       window.pickElement = (el) => useStore.getState().pickElement(el, true)
+      window.setViewport = (viewport) => useStore.getState().setViewport(viewport)
       window.seedComments = (comments) => useStore.getState().setComments(comments)
       window.editFrame = (id, html) => {
         const frame = useStore.getState().canvas.frames.find((f) => f.id === id)
@@ -40,7 +41,13 @@
          for the new one's screens */
       const mountPlayer = (props) =>
         flushSync(() =>
-          root.render(React.createElement(PrototypePlayer, { key: `${props.startFrameId}:${Date.now()}`, ...props })),
+          root.render(
+            React.createElement(
+              TooltipProvider,
+              null,
+              React.createElement(PrototypePlayer, { key: `${props.startFrameId}:${Date.now()}`, ...props }),
+            ),
+          ),
         )
       window.play = (startFrameId) =>
         mountPlayer({

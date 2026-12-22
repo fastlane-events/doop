@@ -12,6 +12,8 @@ vi.mock('../src/lib/api', () => ({
     updateFrame: (id: string, patch: Partial<Frame>) => updateFrame(id, patch),
   },
   errorMessage: (_err: unknown, fallback: string) => fallback,
+  req: () => Promise.reject(new Error('offline')),
+  ApiError: class extends Error {},
 }))
 vi.mock('../src/lib/posthog', () => ({ posthog: { capture: vi.fn() } }))
 const requestFrame = vi.fn(() => Promise.resolve(null))
@@ -60,10 +62,14 @@ function input() {
   return container.querySelector<HTMLInputElement>('input[aria-label="Item name"]')!
 }
 function doubleClick(id: string) {
-  act(() => row(id).dispatchEvent(new MouseEvent('dblclick', { bubbles: true })))
+  act(() => {
+    row(id).dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+  })
 }
 function press(key: string, isComposing = false) {
-  act(() => input().dispatchEvent(new KeyboardEvent('keydown', { key, isComposing, bubbles: true })))
+  act(() => {
+    input().dispatchEvent(new KeyboardEvent('keydown', { key, isComposing, bubbles: true }))
+  })
 }
 async function openMenu(id: string) {
   await act(async () => {
@@ -145,7 +151,9 @@ describe('renaming in the Layers panel', () => {
     press('Delete')
     press('ArrowDown')
     press('Enter', true)
-    act(() => input().dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 })))
+    act(() => {
+      input().dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }))
+    })
     act(() => input().click())
     expect(input()).not.toBeNull()
     expect(useStore.getState().selectedId).toBeNull()
@@ -155,7 +163,7 @@ describe('renaming in the Layers panel', () => {
   })
 
   it.each(['view', 'comment'] as const)('does not rename on a %s link', async (role) => {
-    act(() => useStore.getState().setRole(role))
+    act(() => useStore.getState().setRole(role, false))
     doubleClick('f1')
     doubleClick('image')
     expect(input()).toBeNull()

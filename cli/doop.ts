@@ -22,6 +22,7 @@ import { asset } from './doop/assets.ts'
 import { createContext, type Context, type Flags, type Outcome } from './doop/context.ts'
 import { CliError, EXIT, usage } from './doop/errors.ts'
 import { diff, frames } from './doop/frames.ts'
+import { IMPORT_USAGE, importDesign } from './doop/importDesign.ts'
 import { expand, exportFrames, inspect, screenshot } from './doop/look.ts'
 import { call, guide, init, tools } from './doop/raw.ts'
 import { canvases, link, login, logout, status, whoami } from './doop/session.ts'
@@ -44,6 +45,7 @@ const COMMANDS: Record<string, Command> = {
     summary: 'sign in: approve in the browser, or pass an agent key (or set DOOP_API_KEY and skip this)',
     usage: [
       'doop login                    opens your browser to approve this machine',
+      'doop login --device           prints a code to enter at <server>/cli/device on any device (SSH, containers)',
       'doop login --no-browser       prints a link and takes the code it shows, for a machine with no browser',
       'doop login --key <dpk_…>      an agent key from Settings → Agent keys, for CI',
       '  --server <origin> signs in to a self-hosted server',
@@ -91,8 +93,11 @@ const COMMANDS: Record<string, Command> = {
   diff: { run: diff, summary: 'local files against the canvas', usage: ['doop diff [file…]'] },
   screenshot: {
     run: screenshot,
-    summary: 'render a frame to a PNG and print its path',
-    usage: ['doop screenshot <frame, frame file or component file> [-o file.png] [--scale 2]'],
+    summary: 'render a frame to an image file and print its path',
+    usage: [
+      'doop screenshot <frame or frame file> [-o file.jpg] [--scale 2] [--delay-ms 1500]',
+      'doop screenshot <component file> [-o file.png]',
+    ],
   },
   expand: {
     run: expand,
@@ -122,6 +127,11 @@ const COMMANDS: Record<string, Command> = {
       'doop tokens pull [--format json|css|tailwind|markdown] [-o file]',
       'doop tokens push <tokens.json> [--prune]',
     ],
+  },
+  import: {
+    run: importDesign,
+    summary: 'designs from Paper or JSX files -> frames, converted without a model',
+    usage: IMPORT_USAGE,
   },
   asset: { run: asset, summary: 'upload images, get URLs', usage: ['doop asset upload <file or URL>…'] },
   tools: { run: tools, summary: 'every MCP tool, or one in full', usage: ['doop tools [name]'] },

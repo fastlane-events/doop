@@ -73,6 +73,8 @@ import {
   File,
   FileText,
   Frame,
+  Grid2x2,
+  GripVertical,
   Globe,
   Hand,
   Image,
@@ -128,14 +130,17 @@ import {
   Type,
   Upload,
   Unlink,
+  Unplug,
   User,
   Users,
+  UsersRound,
   Bot,
   Workflow,
   Server,
   Flag,
   MousePointerClick,
   SquareMousePointer,
+  SquareX,
   X,
   Braces,
   Blend,
@@ -143,10 +148,14 @@ import {
   Ruler,
   Space,
   ZoomIn,
+  Compass,
+  AppWindow,
   Rocket,
   Mail,
   Star,
   Megaphone,
+  Maximize,
+  Minimize,
 } from 'lucide-react'
 
 type SvgProps = Omit<SVGProps<SVGSVGElement>, 'ref'>
@@ -263,6 +272,7 @@ export const AlignRightIcon = icon(AlignRight)
 export const AlignJustifyIcon = icon(AlignJustify)
 export const LinkIcon = icon(Link2)
 export const UnlinkIcon = icon(Unlink)
+export const UnplugIcon = icon(Unplug)
 /** Lucide dropped its brand marks; this is its last GitHub outline, kept on
  *  the same grid and stroke as the rest of the set. */
 export function GithubIcon(props: IconProps) {
@@ -308,6 +318,8 @@ export const PageIcon = icon(File)
 /** a PDF document, the Export modal's PDF destination */
 export const PdfIcon = icon(FileText)
 export const BoxIcon = icon(Square)
+export const Grid2x2Icon = icon(Grid2x2)
+export const GripVerticalIcon = icon(GripVertical)
 export const TextIcon = icon(Type)
 export const ImageIcon = icon(Image)
 export const VectorIcon = icon(PenTool)
@@ -320,6 +332,8 @@ export const GridIcon = icon(LayoutGrid)
 export const ListIcon = icon(Menu)
 export const UserIcon = icon(User)
 export const UsersIcon = icon(Users)
+/** a user group: a named set of a workspace's members */
+export const GroupIcon = icon(UsersRound)
 export const BotIcon = icon(Bot)
 export const ClockIcon = icon(Clock)
 /** a prototype interaction's delay */
@@ -400,11 +414,18 @@ export const PrototypeIcon = icon(MousePointerClick)
 export const EditModeIcon = icon(PencilRuler)
 export const PrototypeModeIcon = icon(Route)
 export const FlowStartIcon = icon(Flag)
+/** Close overlay: the boxed X of a prototype's close action. */
+export const CloseOverlayIcon = icon(SquareX)
 export const HotspotIcon = icon(SquareMousePointer)
+/** the player's full screen, and its way back */
+export const FullScreenIcon = icon(Maximize)
+export const ExitFullScreenIcon = icon(Minimize)
 /** review comments: the square bubble */
 export const MessageSquareIcon = icon(MessageSquare)
 /** draft a page: a page skeleton */
 export const LayoutTemplateIcon = icon(LayoutTemplate)
+export const CompassIcon = icon(Compass)
+export const AppWindowIcon = icon(AppWindow)
 
 /* the plan and upgrade surfaces */
 export const RocketIcon = icon(Rocket)

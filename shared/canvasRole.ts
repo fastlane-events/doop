@@ -8,7 +8,7 @@ export type LinkAccess = 'none' | 'view' | 'comment' | 'edit'
 /** What one person may do on a canvas, from least to most. */
 export type CanvasRole = 'view' | 'comment' | 'edit'
 
-export const LINK_ACCESS_LEVELS: readonly LinkAccess[] = ['none', 'view', 'comment', 'edit']
+const LINK_ACCESS_LEVELS: readonly LinkAccess[] = ['none', 'view', 'comment', 'edit']
 
 const RANK: Record<CanvasRole, number> = { view: 0, comment: 1, edit: 2 }
 
@@ -30,4 +30,16 @@ export function storedLinkAccess(value: unknown): Exclude<LinkAccess, 'none'> | 
 /** Does `role` include everything `need` allows? */
 export function roleAllows(role: CanvasRole | null | undefined, need: CanvasRole): boolean {
   return !!role && RANK[role] >= RANK[need]
+}
+
+/** The more permissive of two roles; a person's grants only add up. */
+export function higherRole(a: CanvasRole | null | undefined, b: CanvasRole | null | undefined): CanvasRole | null {
+  if (!a) return b ?? null
+  if (!b) return a
+  return RANK[a] >= RANK[b] ? a : b
+}
+
+/** A role an invite to one canvas may carry. */
+export function isCanvasRole(value: unknown): value is CanvasRole {
+  return value === 'view' || value === 'comment' || value === 'edit'
 }

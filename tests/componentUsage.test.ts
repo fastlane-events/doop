@@ -1,8 +1,15 @@
+import { FrameHtmlNotLoadedError, setHtml, unloadHtml } from '../server/frameHtml.ts'
+import { transaction } from '../server/journal.ts'
+import { DependencyIndex } from '../shared/dependencyIndex.ts'
+import { componentsNesting } from '../shared/componentCommands.ts'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+/* access reads from the server's memory: there is no database here */
+vi.mock('../server/accessReads.ts', () => import('./memoryAccess.ts'))
 vi.mock('../server/db/persist.ts', () => ({
+  readTasks: async () => ({ tasks: [], feedback: [] }),
   saveCanvas: () => {},
   refreshAssetRefs: () => {},
   saveFrame: () => {},
@@ -35,8 +42,8 @@ import * as propagation from '../server/propagation.ts'
 import { blankComponent } from '../server/components.ts'
 import { catalog, componentDetail, usageOf } from '../server/componentActions.ts'
 import { usageScans } from '../server/componentUsage.ts'
-import { COMPONENT_ATTR, INSTANCE_ATTR } from '../shared/components.ts'
 import type { Actor, Canvas } from '../shared/types.ts'
+import { DOOP_ATTR } from '../shared/doopAttrs.ts'
 
 const OWNER = 'owner-usage'
 const actor = { name: 'Tester', kind: 'user', color: '#000', clientId: 'x' } as unknown as Actor
@@ -46,7 +53,7 @@ const framed = (id: string) => store.getFrame(id)!.html
 
 /** Usage as it was computed before the index: one split of every frame per component. */
 function oldUsageOf(canvas: Canvas, id: string) {
-  const marker = ` ${INSTANCE_ATTR}="${id}"`
+  const marker = ` ${DOOP_ATTR.instance}="${id}"`
   const frames = canvas.frames.flatMap((frame) => {
     const instances = frame.html.split(marker).length - 1
     return instances
@@ -66,14 +73,14 @@ function fixture() {
     actions.updateFrame(frame.id, { html: doc(markup(def.id)) }, actor)
     return { def, frame }
   }
-  const button = make('Button', (id) => `<button class="btn" ${COMPONENT_ATTR}="${id}"><span>Buy</span></button>`)
-  const tag = make('Tag', (id) => `<span class="tag" ${COMPONENT_ATTR}="${id}">New</span>`)
+  const button = make('Button', (id) => `<button class="btn" ${DOOP_ATTR.component}="${id}"><span>Buy</span></button>`)
+  const tag = make('Tag', (id) => `<span class="tag" ${DOOP_ATTR.component}="${id}">New</span>`)
   const card = make(
     'Card',
-    (id) => `<div class="card" ${COMPONENT_ATTR}="${id}"><h2>T</h2><doop-use component="Button"></doop-use></div>`,
+    (id) => `<div class="card" ${DOOP_ATTR.component}="${id}"><h2>T</h2><doop-use component="Button"></doop-use></div>`,
   )
-  const row = make('Row', (id) => `<li class="row" ${COMPONENT_ATTR}="${id}"><span>Row</span></li>`)
-  const unused = make('Unused', (id) => `<i ${COMPONENT_ATTR}="${id}">x</i>`)
+  const row = make('Row', (id) => `<li class="row" ${DOOP_ATTR.component}="${id}"><span>Row</span></li>`)
+  const unused = make('Unused', (id) => `<i ${DOOP_ATTR.component}="${id}">x</i>`)
   const bodies = [
     `<doop-use component="Button"></doop-use><doop-use component="Button"></doop-use>`,
     `<doop-use component="Card"></doop-use><doop-use component="Tag"></doop-use>`,
@@ -173,5 +180,75 @@ describe('component usage', () => {
     /* the instances follow later, in the propagation queue: the call itself reads none of their frames */
     for (const html of before) expect(parsed.documents).not.toContain(html)
     await client.close()
+  })
+})
+
+describe('component dependencies', () => {
+  it('keeps each direction equal to a fresh rebuild through duplicate removal, swaps, reset and detach', () => {
+    const graph = new DependencyIndex()
+    const state = new Map<string, Map<string, number>>()
+    const change = (frame: string, refs: string[]) => {
+      const counts = new Map<string, number>()
+      for (const ref of refs) counts.set(ref, (counts.get(ref) ?? 0) + 1)
+      state.set(frame, counts)
+      graph.replace(frame, 'stamp', counts)
+      for (const target of ['a', 'b']) {
+        const rebuilt = new Map(
+          [...state].flatMap(([key, edges]) => (edges.has(target) ? [[key, edges.get(target)!] as const] : [])),
+        )
+        expect(graph.consumers(target) ?? new Map()).toEqual(rebuilt)
+      }
+      for (const [key, edges] of state) expect(graph.dependencies(key, 'stamp')).toEqual(edges)
+    }
+    change('one', ['a', 'a'])
+    change('two', ['b'])
+    change('one', ['a'])
+    change('one', ['b'])
+    change('one', ['a'])
+    change('one', [])
+    graph.delete('two')
+    expect(graph.consumers('b')).toBeUndefined()
+    expect(graph.dependencies('two', 'stamp')).toBeUndefined()
+  })
+
+  it('does not count an unloaded page as empty, or return a rolled back edit at a reused stamp', () => {
+    const { canvas, button, tag, frames } = fixture()
+    const frame = frames[0]!
+    const original = frame.html
+    unloadHtml(frame)
+    expect(() => usageOf(canvas, button.def.id)).toThrow(FrameHtmlNotLoadedError)
+    setHtml(frame, original)
+    expect(usageOf(canvas, button.def.id)).toEqual(oldUsageOf(canvas, button.def.id))
+    const counted = usageOf(canvas, button.def.id)
+    unloadHtml(frame)
+    expect(usageOf(canvas, button.def.id)).toEqual(counted)
+    setHtml(frame, original)
+    const stamp = frame.updatedAt + 1
+    expect(() =>
+      transaction(() => {
+        frame.updatedAt = stamp
+        frame.html = '<p>draft</p>'
+        expect(usageOf(canvas, button.def.id).frames.some((f) => f.id === frame.id)).toBe(false)
+        throw new Error('rolled back')
+      }),
+    ).toThrow('rolled back')
+    frame.html = original
+    expect(usageOf(canvas, button.def.id)).toEqual(oldUsageOf(canvas, button.def.id))
+    expect(usageOf(canvas, tag.def.id)).toEqual(oldUsageOf(canvas, tag.def.id))
+    expect(usageOf({ ...canvas }, button.def.id)).toEqual(usageOf(canvas, button.def.id))
+  })
+
+  it('follows names, swaps and transitive parents once even with a cyclic definition', () => {
+    const { button, card, row, tag } = fixture()
+    const defs = [
+      { ...button.def, template: '<doop-use component="Row"></doop-use>' },
+      { ...row.def, template: '<doop-use component="Card"></doop-use>' },
+      { ...card.def, template: '<doop-use component="Button"></doop-use>' },
+      {
+        ...tag.def,
+        template: `<doop-use component="Other" overrides='{"root":{"swap":"${button.def.id}"}}'></doop-use>`,
+      },
+    ]
+    expect(componentsNesting(defs, button.def.id)).toEqual(new Set([row.def.id, card.def.id, tag.def.id]))
   })
 })

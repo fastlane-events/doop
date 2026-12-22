@@ -1,3 +1,5 @@
+import { stubEnv, unstubAllEnvs } from './envStub.ts'
+import { activityOf, saveActivity } from './support/activityLog.ts'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { describe, expect, it, vi } from 'vitest'
@@ -8,7 +10,14 @@ import { RESIDENT_TOOLS } from '../server/resident.ts'
 import { MAX_DECISION_CHARS } from '../shared/designDecisions.ts'
 import packageJson from '../package.json' with { type: 'json' }
 
-vi.mock('../server/db/persist.ts', () => ({ saveCanvas: () => {}, saveFrame: () => {}, saveActivity: () => {} }))
+/* access reads from the server's memory: there is no database here */
+vi.mock('../server/accessReads.ts', () => import('./memoryAccess.ts'))
+vi.mock('../server/db/persist.ts', () => ({
+  readTasks: async () => ({ tasks: [], feedback: [] }),
+  saveCanvas: () => {},
+  saveFrame: () => {},
+  saveActivity: (...args: Parameters<typeof saveActivity>) => saveActivity(...args),
+}))
 
 interface ToolInputSchema {
   properties?: Record<string, unknown>
@@ -100,8 +109,8 @@ describe('MCP generate_image tool contract', () => {
       )
       expect(new Set(schema.required)).toEqual(new Set(['prompt', 'canvas_id', 'agent_name']))
       expect(client.getInstructions()).toContain('generate_image')
-      /* an agent learns up front that the call needs an image provider */
-      expect(generate!.description).toContain(IMAGE_PROVIDER_NOTE)
+      expect(generate!.description).toMatch(/quota|charges/)
+      expect(generate!.description).not.toMatch(/Gemini|OpenAI|ChatGPT|API key/i)
 
       /* an unknown canvas must be refused before anything is spent */
       const result = await client.callTool({
@@ -113,6 +122,25 @@ describe('MCP generate_image tool contract', () => {
       await client.close()
       await server.close()
     }
+  })
+
+  it('returns setup instructions when no account or server key can generate images', async ({ onTestFinished }) => {
+    const canvas = { id: 'no-image-provider', ownerId: 'test-owner-id', name: 'Test', frames: [] }
+    const { client, close } = await pagesClient(canvas, 'ChatGPT')
+    onTestFinished(close)
+    const accounts = vi.spyOn(await import('../server/modelAccounts.ts'), 'getAccounts').mockResolvedValue([])
+    onTestFinished(() => accounts.mockRestore())
+    onTestFinished(unstubAllEnvs)
+    for (const key of ['OPENAI_API_KEY', 'GEMINI_API_KEY', 'ARK_API_KEY']) stubEnv(key, undefined)
+
+    const result = await client.callTool({
+      name: 'generate_image',
+      arguments: { prompt: 'a red circle', canvas_id: canvas.id, agent_name: 'Test' },
+    })
+    expect(result).toMatchObject({
+      isError: true,
+      content: [{ type: 'text', text: expect.stringContaining('Settings → Doop Agent') }],
+    })
   })
 })
 
@@ -261,7 +289,7 @@ it('update_canvas renames the canvas, tells the room and logs it once', async ()
 
     expect((await rename('Checkout flow')).isError).toBeFalsy()
     expect(renames()).toHaveLength(1)
-    expect(actions.getActivity(canvas.id).filter((a) => a.message.includes('renamed the canvas'))).toHaveLength(1)
+    expect(activityOf(canvas.id).filter((a) => a.message.includes('renamed the canvas'))).toHaveLength(1)
 
     expect((await rename('   ')).isError).toBe(true)
     expect((await rename('x'.repeat(MAX_CANVAS_NAME + 1))).isError).toBe(true)
@@ -406,6 +434,40 @@ describe('MCP ChatGPT app contract', () => {
     }
   }
 
+  it('keeps the same ordered tool definitions with and without preview cards', async () => {
+    async function definitions(clientName: string) {
+      const { client, close } = await connected(clientName)
+      try {
+        const { tools } = await client.listTools()
+        return tools.map(({ _meta, ...definition }) => definition)
+      } finally {
+        await close()
+      }
+    }
+
+    expect(await definitions('ChatGPT')).toEqual(await definitions('codex-mcp-client'))
+  })
+
+  it('offers native component creation and insertion to ChatGPT', async ({ onTestFinished }) => {
+    const { client, close } = await connected('ChatGPT')
+    onTestFinished(close)
+    const { tools } = await client.listTools()
+    expect(tools.map((tool) => tool.name)).toEqual(
+      expect.arrayContaining(['create_component', 'create_components', 'insert_instance']),
+    )
+  })
+
+  it('describes page, thumbnail and layer operations without product comparisons', async ({ onTestFinished }) => {
+    const { client, close } = await connected('ChatGPT')
+    onTestFinished(close)
+    const { tools } = await client.listTools()
+    for (const name of ['set_page_background', 'set_canvas_thumbnail', 'export_layer']) {
+      const tool = tools.find((entry) => entry.name === name)
+      expect(tool?.description, name).toBeTruthy()
+      expect(tool?.description, name).not.toMatch(/Figma/i)
+    }
+  })
+
   it('declares readOnlyHint, destructiveHint and openWorldHint explicitly on every tool, with a title', async () => {
     const { client, close } = await connected()
     try {
@@ -420,13 +482,16 @@ describe('MCP ChatGPT app contract', () => {
         if (a.readOnlyHint) expect(a.destructiveHint, `${tool.name} read-only but destructive`).toBe(false)
       }
       const byName = Object.fromEntries(tools.map((t) => [t.name, t]))
+      for (const name of ['upload_font', 'sync_storybook', 'update_instances', 'publish_library']) {
+        expect(byName[name]?.annotations?.destructiveHint, name).toBe(true)
+      }
       expect(byName.delete_frame!.annotations!.destructiveHint).toBe(true)
       expect(byName.set_frame_html!.annotations!.destructiveHint).toBe(true)
       expect(byName.get_frame_screenshot!.annotations!.readOnlyHint).toBe(true)
       expect(byName.search_images!.annotations!.openWorldHint).toBe(true)
       expect(byName.list_backgrounds!.annotations!.openWorldHint).toBe(false)
       expect(byName.save_decision!.annotations!.idempotentHint).toBe(true)
-      /* calls OpenAI on the person's account */
+      /* sends the prompt to an image provider */
       expect(byName.generate_image!.annotations!.openWorldHint).toBe(true)
       /* start=true clears the frame; find-and-replace can delete content */
       expect(byName.append_frame_html!.annotations!.destructiveHint).toBe(true)
@@ -520,6 +585,7 @@ describe('MCP ChatGPT app contract', () => {
           'ui://doop/frame-preview-1.html',
           'ui://doop/frame-preview-2.html',
           'ui://doop/frame-preview-3.html',
+          'ui://doop/frame-preview-4.html',
         ]),
       )
       expect(html.text).toContain('class="retry"')

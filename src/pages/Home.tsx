@@ -1,21 +1,32 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ClientCanvas, CanvasMeta, WorkspaceSummary } from '../../shared/types'
+import { folderRoleAllows, type FolderSummary } from '../../shared/folders'
 import { colorFor } from '../../shared/types'
 import { MAX_CANVAS_NAME } from '../../shared/pages'
 import { api, errorMessage, paywalledWorkspace } from '../lib/api'
 import { authClient } from '../lib/auth'
 import { useUserEvents } from '../hooks/use-user-events'
-import { navigate } from '../App'
+import { navigate } from '../lib/navigate'
 import { timeAgo } from '../lib/time'
 import { useStore } from '../lib/store'
 import { isResidentLimit } from '../components/TeamAllowance'
 import { canvasNameFromPrompt, draftsCardTitle, type DraftCount } from '../lib/homePrompt'
 import { currentRunnerPick } from '../lib/runnerPick'
 import { AgentTile } from '../components/AgentIcon'
-import { AppRail, railLayout } from '../components/AppRail'
+import { AppRail, railLayout, scopeParts } from '../components/AppRail'
+import { isHomeScope, type HomeScope } from '../../shared/homeScope'
+import { useUrlParam } from '../hooks/use-url-param'
+import {
+  FolderNameModal,
+  FolderShareModal,
+  MoveToFolderModal,
+  folderPath,
+  useAccessSummary,
+} from '../components/FolderModals'
 import { ConnectModal } from '../components/ConnectModal'
 import { FramePreview, FrameThumb } from '../components/FramePreview'
 import { HomeHero } from '../components/HomeHero'
+import { useOnboardingAsk } from '../hooks/use-onboarding'
 import { IosAppPrompt } from '../components/NativeAppPromo'
 import { StarCard } from '../components/StarCard'
 import { SourcePicker } from '../components/ImportSources'
@@ -25,7 +36,7 @@ import { Input } from '../components/ui/input'
 import { ShareModal } from '../components/ShareModal'
 import { CreateWorkspaceModal, MoveCanvasModal, UpgradeModal } from '../components/WorkspaceModals'
 import { posthog } from '../lib/posthog'
-import { closeTab, openCanvasTab, pruneTabs, renameTab } from '../lib/desktop'
+import { claimNewCanvas, closeTab, openCanvasTab, pruneTabs, renameTab } from '../lib/desktop'
 import { AvatarStack } from '../components/ui/avatar'
 import { EmptyState } from '../components/ui/empty-state'
 import { Button } from '../components/ui/button'
@@ -48,9 +59,13 @@ import {
 } from '../components/ui/dropdown-menu'
 import {
   BuildingIcon,
+  ChevronRightIcon,
   CopyIcon,
   EditIcon,
+  FolderIcon,
+  FolderPlusIcon,
   GridIcon,
+  LockIcon,
   ListIcon,
   MoreHorizontalIcon,
   PlusIcon,
@@ -63,9 +78,7 @@ import { Toast } from '../components/ui/toast'
 import { DashContent, DashHeader, DashLayout, DashMain } from '../components/ui/dash'
 import { useT, type PlainMessageKey } from '../lib/i18n'
 import { prefetchWorkspace } from '../lib/workspaceCache'
-
-/** the three fixed views, or one workspace (`ws:<id>`) */
-type Scope = 'all' | 'mine' | 'shared' | `ws:${string}`
+import { pressedKey } from '../lib/keys'
 
 /** how the list is ordered; the default is what the server already sends */
 type Sort = 'updated' | 'name' | 'created'
@@ -76,8 +89,8 @@ const SORT_LABELS: Record<Sort, PlainMessageKey> = {
 }
 const isSort = (value: string): value is Sort => Object.hasOwn(SORT_LABELS, value)
 
-function workspaceOf(scope: Scope): string | undefined {
-  return scope.startsWith('ws:') ? scope.slice(3) : undefined
+function workspaceOf(scope: HomeScope): string | undefined {
+  return scopeParts(scope).workspaceId
 }
 
 export function Home() {
@@ -85,15 +98,19 @@ export function Home() {
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([])
   /* an empty list is an answer too: someone removed from their last workspace */
   const [workspacesLoaded, setWorkspacesLoaded] = useState(false)
-  const [scope, setScope] = useState<Scope>(() => {
-    const wanted = new URLSearchParams(location.search).get('scope')
-    return wanted === 'mine' || wanted === 'shared' || wanted?.startsWith('ws:') ? (wanted as Scope) : 'all'
-  })
+  const [scope, setScope] = useUrlParam('scope', { defaultValue: 'all', validate: isHomeScope })
   const [sort, setSort] = useState<Sort>('updated')
   const [view, setView] = useState<'grid' | 'list'>('grid')
   const [shareCanvas, setShareCanvas] = useState<ClientCanvas | null>(null)
   const [deleteCanvas, setDeleteCanvas] = useState<CanvasMeta | null>(null)
   const [moveCanvas, setMoveCanvas] = useState<CanvasMeta | null>(null)
+  const [folderMove, setFolderMove] = useState<CanvasMeta | null>(null)
+  /* the scoped workspace's folders the person may open; null until they load */
+  const [folders, setFolders] = useState<{ workspaceId: string; list: FolderSummary[] } | null>(null)
+  /* naming a folder: a new one (in `parent`, when set) or a rename */
+  const [naming, setNaming] = useState<{ parent?: FolderSummary; folder?: FolderSummary } | null>(null)
+  const [sharingFolder, setSharingFolder] = useState<FolderSummary | null>(null)
+  const [deletingFolder, setDeletingFolder] = useState<FolderSummary | null>(null)
   const [renameCanvas, setRenameCanvas] = useState<CanvasMeta | null>(null)
   const [creatingWorkspace, setCreatingWorkspace] = useState(
     () => new URLSearchParams(location.search).get('workspace') === 'new',
@@ -109,14 +126,13 @@ export function Home() {
   /* the rail's "Ask Doop" and ⌘/ hand the keyboard to the composer */
   const [composerFocusAt, setComposerFocusAt] = useState(0)
   const { data: session } = authClient.useSession()
+  const onboarding = useOnboardingAsk(session?.user.id)
   const t = useT()
 
   useEffect(() => {
-    /* the rail on another page sends people here with a scope or a request
-       in the URL; it comes off once read so a reload does not replay it */
+    /* Only the request to create a workspace is a one-off. */
     const url = new URL(location.href)
-    if (url.searchParams.has('scope') || url.searchParams.has('workspace')) {
-      url.searchParams.delete('scope')
+    if (url.searchParams.get('workspace') === 'new') {
       url.searchParams.delete('workspace')
       history.replaceState(history.state, '', `${url.pathname}${url.search}${url.hash}`)
     }
@@ -126,13 +142,17 @@ export function Home() {
   /* a canvas shared with (or taken from) this account, elsewhere: refetch so
      "Shared with me" follows without a reload */
   useUserEvents((event) => {
-    if (event.type === 'canvases') reload()
+    if (event.type !== 'canvases') return
+    reload()
+    /* a folder shared with them, or taken away */
+    const workspaceId = workspaceOf(scope)
+    if (workspaceId) loadFolders(workspaceId)
   })
 
   /* ⌘/ hands the keyboard to the composer; ⌘K opens the rail's search */
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
-      if (e.key === '/' && (e.metaKey || e.ctrlKey)) {
+      if (pressedKey(e) === '/' && (e.metaKey || e.ctrlKey) && !e.altKey) {
         e.preventDefault()
         setComposerFocusAt(Date.now())
       }
@@ -146,7 +166,7 @@ export function Home() {
   async function createCanvas() {
     const workspaceId = workspaceOf(scope)
     try {
-      const canvas = await api.createCanvas('Untitled canvas', workspaceId)
+      const canvas = await api.createCanvas('Untitled canvas', workspaceId, addingTo())
       posthog.capture('canvas_created', { workspace: !!workspaceId })
       open(canvas.id, canvas.name)
     } catch (error) {
@@ -155,6 +175,10 @@ export function Home() {
       else showToast(errorMessage(error, t('home.createCanvasFailed')))
     }
   }
+
+  /* ⌘N in the desktop app is the New canvas button; claimed again on every
+     render, so the key files the canvas in the scope on screen */
+  useEffect(() => claimNewCanvas(createCanvas))
 
   /** The composer: a fresh canvas named after the brief, the brief queued as
    *  its first card, and the canvas opened so the drafts stream in on-screen.
@@ -165,7 +189,7 @@ export function Home() {
     setStarting(true)
     const workspaceId = workspaceOf(scope)
     try {
-      const canvas = await api.createCanvas(canvasNameFromPrompt(text), workspaceId)
+      const canvas = await api.createCanvas(canvasNameFromPrompt(text), workspaceId, addingTo())
       try {
         await api.addCard(canvas.id, draftsCardTitle(text, drafts), ['doop'], undefined, undefined, currentRunnerPick())
         posthog.capture('home_prompt_submitted', { drafts, workspace: !!workspaceId })
@@ -204,7 +228,7 @@ export function Home() {
     setStarting(true)
     const workspaceId = workspaceOf(scope)
     try {
-      const canvas = await api.createCanvas('Imported design', workspaceId)
+      const canvas = await api.createCanvas('Imported design', workspaceId, addingTo())
       posthog.capture('canvas_created', { workspace: !!workspaceId, via: 'import', source })
       setImporting(false)
       navigate(`/c/${canvas.id}?import=${encodeURIComponent(source)}`)
@@ -214,6 +238,47 @@ export function Home() {
       else showToast(errorMessage(error, t('home.startImportFailed')))
     } finally {
       setStarting(false)
+    }
+  }
+
+  /** The folder in view, when the person may add canvases to it: a new canvas
+   *  goes there. One they may only look at leaves it on the workspace's top level. */
+  function addingTo(): string | undefined {
+    return currentFolder && folderRoleAllows(currentFolder.role, 'edit') ? currentFolder.id : undefined
+  }
+
+  function loadFolders(workspaceId: string) {
+    api
+      .listFolders(workspaceId)
+      /* kept under its workspace: another workspace in view by then does not show it */
+      .then((res) => setFolders({ workspaceId, list: res.folders }))
+      .catch(console.error)
+  }
+
+  /** Put a folder just made or renamed in the list at once, ahead of the reload. */
+  function keepFolder(folder: FolderSummary) {
+    setFolders((prev) => {
+      const list = prev?.workspaceId === folder.workspaceId ? prev.list : []
+      const known = list.some((f) => f.id === folder.id)
+      return {
+        workspaceId: folder.workspaceId,
+        list: known ? list.map((f) => (f.id === folder.id ? folder : f)) : [...list, folder],
+      }
+    })
+  }
+
+  async function removeFolder(folder: FolderSummary) {
+    try {
+      await api.deleteFolder(folder.workspaceId, folder.id)
+      posthog.capture('folder_deleted')
+      showToast(t('folders.deleted'))
+      if (scopeParts(scope).folderId === folder.id)
+        setScope(folder.parentId ? `ws:${folder.workspaceId}/${folder.parentId}` : `ws:${folder.workspaceId}`, {
+          replace: true,
+        })
+      loadFolders(folder.workspaceId)
+    } catch (error) {
+      showToast(errorMessage(error, t('folders.deleteFailed')))
     }
   }
 
@@ -297,29 +362,58 @@ export function Home() {
 
   const first = session?.user.name?.split(' ')[0]
   const scopedWorkspace = workspaceOf(scope)
+  const scopedFolder = scopeParts(scope).folderId
   const currentWorkspace = scopedWorkspace ? workspaces.find((w) => w.id === scopedWorkspace) : undefined
+  /* the folders of the workspace in view; another workspace's are not shown while its own load */
+  const folderList = folders && folders.workspaceId === scopedWorkspace ? folders.list : null
+  const currentFolder = scopedFolder ? folderList?.find((f) => f.id === scopedFolder) : undefined
+  const path = folderList && scopedFolder ? folderPath(folderList, scopedFolder) : []
+  const accessSummary = useAccessSummary()
   /* its settings are one rail row away: have them ready to draw */
   const currentWorkspaceId = currentWorkspace?.id
   useEffect(() => {
     if (currentWorkspaceId) prefetchWorkspace(currentWorkspaceId)
   }, [currentWorkspaceId])
-  /* a workspace that vanished (deleted, or left) drops the view back to all */
-  const scopeGone = !!scopedWorkspace && workspacesLoaded && !currentWorkspace
-  const [seenScopeGone, setSeenScopeGone] = useState(false)
-  if (scopeGone !== seenScopeGone) {
-    setSeenScopeGone(scopeGone)
-    if (scopeGone) setScope('all')
-  }
+  /* the workspace in view brings its folders */
+  useEffect(() => {
+    if (!scopedWorkspace) return
+    let live = true
+    api
+      .listFolders(scopedWorkspace)
+      .then((res) => live && setFolders({ workspaceId: scopedWorkspace, list: res.folders }))
+      .catch(console.error)
+    return () => {
+      live = false
+    }
+  }, [scopedWorkspace])
+  /* Wait for the lists before giving up on a link. Back must not reopen a vanished folder. */
+  useEffect(() => {
+    if (!scopedWorkspace || !workspacesLoaded) return
+    if (!currentWorkspace) setScope('all', { replace: true })
+    else if (scopedFolder && folderList && !currentFolder) setScope(`ws:${scopedWorkspace}`, { replace: true })
+  }, [scopedWorkspace, workspacesLoaded, currentWorkspace, scopedFolder, folderList, currentFolder, setScope])
 
   const visible = useMemo(() => {
-    const ws = workspaceOf(scope)
+    const { workspaceId: ws, folderId } = scopeParts(scope)
+    /* a canvas in a folder this person cannot open (one they were invited to) shows on the top level */
+    const known = new Set((folderList ?? []).map((f) => f.id))
+    const inView = (c: CanvasMeta) =>
+      folderId
+        ? c.folderId === folderId
+        : c.workspaceId === ws && (!c.folderId || (!!folderList && !known.has(c.folderId)))
     const list = (canvases ?? []).filter((c) =>
-      ws ? c.workspaceId === ws : scope === 'mine' ? !c.shared : scope === 'shared' ? !!c.shared : true,
+      ws ? inView(c) : scope === 'mine' ? !c.shared : scope === 'shared' ? !!c.shared : true,
     )
     if (sort === 'name') return [...list].sort((a, b) => a.name.localeCompare(b.name))
     if (sort === 'created') return [...list].sort((a, b) => b.createdAt - a.createdAt)
     return list
-  }, [canvases, scope, sort])
+  }, [canvases, scope, sort, folderList])
+
+  /* the folders shown above the canvases: the workspace's top-level ones, or the one in view's own */
+  const shownFolders = scopedWorkspace ? (folderList ?? []).filter((f) => f.parentId === scopedFolder) : []
+  const folderMoveWorkspace = folderMove ? workspaces.find((w) => w.id === folderMove.workspaceId) : undefined
+  /* a new folder goes where the person is, if they may add there */
+  const mayAddFolder = !!currentWorkspace && (!currentFolder || folderRoleAllows(currentFolder.role, 'edit'))
 
   const empty = canvases !== null && canvases.length === 0
   const listTitle = currentWorkspace
@@ -336,6 +430,7 @@ export function Home() {
         active={scope}
         canvases={canvases}
         workspaces={workspacesLoaded ? workspaces : null}
+        folders={scopedWorkspace ? folderList : undefined}
         onScope={setScope}
         onCreateWorkspace={() => setCreatingWorkspace(true)}
       />
@@ -385,19 +480,85 @@ export function Home() {
 
             {/* the list's own header: what is listed, and the controls that narrow it */}
             <div className="flex flex-wrap items-center gap-2 md:flex-nowrap">
-              <h2 className="min-w-0 flex-1 truncate text-body font-medium text-ink">
-                {currentWorkspace && listTitle}
-                {currentWorkspace && (
-                  <span className="ml-2 font-normal text-ink-faint">
-                    {t('home.people', { count: currentWorkspace.memberCount })} ·{' '}
-                    {currentWorkspace.plan === 'team' && currentWorkspace.active
-                      ? t('home.teamPlan')
-                      : currentWorkspace.active
-                        ? t('home.sharedWorkspace')
-                        : t('home.noPlanYet')}
+              {currentWorkspace && currentFolder ? (
+                <nav aria-label={t('folders.pathAria')} className="flex min-w-0 flex-1 items-center gap-1 text-body">
+                  <Pressable
+                    layout="inline"
+                    focus="ring"
+                    className="min-w-0 shrink truncate text-ink-faint hover:text-ink"
+                    onClick={() => setScope(`ws:${currentWorkspace.id}`)}
+                  >
+                    <span className="truncate">{currentWorkspace.name}</span>
+                  </Pressable>
+                  {path.map((folder) => (
+                    <span key={folder.id} className="flex min-w-0 items-center gap-1">
+                      <ChevronRightIcon width={12} height={12} className="flex-none text-ink-faint" aria-hidden />
+                      {folder.id === currentFolder.id ? (
+                        <h2 className="truncate font-medium text-ink">{folder.name}</h2>
+                      ) : (
+                        <Pressable
+                          layout="inline"
+                          focus="ring"
+                          className="min-w-0 truncate text-ink-faint hover:text-ink"
+                          onClick={() => setScope(`ws:${currentWorkspace.id}/${folder.id}`)}
+                        >
+                          <span className="truncate">{folder.name}</span>
+                        </Pressable>
+                      )}
+                    </span>
+                  ))}
+                  <span className="ml-2 hidden flex-none items-center gap-1 text-ink-faint sm:flex">
+                    {currentFolder.access === 'none' && <LockIcon width={12} height={12} aria-hidden />}
+                    {accessSummary(currentFolder.access, currentWorkspace.name)}
                   </span>
-                )}
-              </h2>
+                </nav>
+              ) : (
+                <h2 className="min-w-0 flex-1 truncate text-body font-medium text-ink">
+                  {currentWorkspace && listTitle}
+                  {currentWorkspace && (
+                    <span className="ml-2 font-normal text-ink-faint">
+                      {t('home.people', { count: currentWorkspace.memberCount })} ·{' '}
+                      {currentWorkspace.plan === 'team' && currentWorkspace.active
+                        ? t('home.teamPlan')
+                        : currentWorkspace.active
+                          ? t('home.sharedWorkspace')
+                          : t('home.noPlanYet')}
+                    </span>
+                  )}
+                </h2>
+              )}
+              {mayAddFolder && (
+                <Button size="sm" onClick={() => setNaming(currentFolder ? { parent: currentFolder } : {})}>
+                  <FolderPlusIcon width={14} height={14} className="text-ink-soft" /> {t('folders.newFolder')}
+                </Button>
+              )}
+              {currentFolder && (
+                <Button size="sm" onClick={() => setSharingFolder(currentFolder)}>
+                  <ShareIcon width={14} height={14} className="text-ink-soft" /> {t('folders.share')}
+                </Button>
+              )}
+              {currentFolder?.manage && (
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <IconButton
+                      size="md"
+                      variant="quiet"
+                      aria-label={t('folders.actionsAria', { name: currentFolder.name })}
+                    >
+                      <MoreHorizontalIcon className="size-4" />
+                    </IconButton>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end" width="sm">
+                    <DropdownMenuItem onSelect={() => setNaming({ folder: currentFolder })}>
+                      <EditIcon className="size-4" /> {t('folders.rename')}
+                    </DropdownMenuItem>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem tone="danger" onSelect={() => setDeletingFolder(currentFolder)}>
+                      <TrashIcon className="size-4" /> {t('folders.delete')}
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              )}
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
                   <MenuButton aria-label={t('home.sortAria', { label: t(SORT_LABELS[sort]) })}>
@@ -429,6 +590,34 @@ export function Home() {
               </SegmentedIcons>
             </div>
 
+            {shownFolders.length > 0 && (
+              <div className="mt-4 grid grid-cols-[minmax(0,1fr)] gap-2.5 xs:grid-cols-[repeat(auto-fill,minmax(200px,1fr))]">
+                {shownFolders.map((folder) => (
+                  <Pressable
+                    key={folder.id}
+                    className="flex min-w-0 items-center gap-2.5 rounded-card bg-surface px-3.5 py-3 shadow-ring transition-shadow hover:shadow-ring-hover"
+                    onClick={() => setScope(`ws:${folder.workspaceId}/${folder.id}`)}
+                  >
+                    <FolderIcon size="rail" className="flex-none text-ink-soft" aria-hidden />
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-body font-medium text-ink">{folder.name}</span>
+                      <span className="block truncate text-caption text-ink-faint">
+                        {t('folders.canvasCount', { count: folder.canvasCount })}
+                      </span>
+                    </span>
+                    {folder.access === 'none' && (
+                      <LockIcon
+                        width={12}
+                        height={12}
+                        className="flex-none text-ink-faint"
+                        aria-label={t('folders.private')}
+                      />
+                    )}
+                  </Pressable>
+                ))}
+              </div>
+            )}
+
             {empty ? (
               <EmptyState
                 className="mt-5"
@@ -441,7 +630,11 @@ export function Home() {
                 }
               />
             ) : canvases !== null && visible.length === 0 ? (
-              <p className="mt-7 text-copy text-ink-soft">{t('home.nothingHere')}</p>
+              shownFolders.length ? null : (
+                <p className="mt-7 text-copy text-ink-soft">
+                  {currentFolder ? t('folders.emptyFolder') : t('home.nothingHere')}
+                </p>
+              )
             ) : view === 'grid' ? (
               <div className="mt-4 grid grid-cols-[minmax(0,1fr)] gap-3.5 xs:grid-cols-[repeat(auto-fill,minmax(230px,1fr))] md:gap-[18px]">
                 {canvases === null && [0, 1, 2, 3].map((i) => <Skeleton key={i} index={i} shape="tile" aspect="5/3" />)}
@@ -449,7 +642,7 @@ export function Home() {
                   <Tile key={c.id}>
                     <Pressable onClick={() => open(c.id, c.name)}>
                       <TileCover aspect="5/3">
-                        <FramePreview frameId={c.previewFrameId} />
+                        <FramePreview frameId={c.previewFrameId} fit={c.fitPreview} />
                         <AgentStack canvas={c} />
                       </TileCover>
                       <TileBody className="flex items-center gap-2.5">
@@ -471,6 +664,7 @@ export function Home() {
                       onDuplicate={() => duplicate(c)}
                       onRename={() => setRenameCanvas(c)}
                       onMove={workspaces.length && canManage(c) ? () => setMoveCanvas(c) : undefined}
+                      onMoveToFolder={c.workspaceId && canManage(c) ? () => setFolderMove(c) : undefined}
                       onDelete={canManage(c) ? () => setDeleteCanvas(c) : undefined}
                     />
                   </Tile>
@@ -499,11 +693,8 @@ export function Home() {
                       className="flex min-w-0 flex-1 items-center gap-2.5 px-3 py-2.5 md:gap-[13px] md:px-3.5 md:py-[9px]"
                       onClick={() => open(c.id, c.name)}
                     >
-                      <FrameThumb frameId={c.previewFrameId} />
+                      <FrameThumb frameId={c.previewFrameId} fit={c.fitPreview} />
                       <span className="min-w-0 flex-1 truncate text-body font-medium">{c.name}</span>
-                      <span className="hidden w-[82px] flex-none text-caption text-ink-faint sm:block">
-                        {t('home.frames', { count: c.frameCount })}
-                      </span>
                       <span className="hidden w-[72px] flex-none xs:flex">
                         <PeopleStack canvas={c} />
                       </span>
@@ -525,6 +716,7 @@ export function Home() {
                         onDuplicate={() => duplicate(c)}
                         onRename={() => setRenameCanvas(c)}
                         onMove={workspaces.length && canManage(c) ? () => setMoveCanvas(c) : undefined}
+                        onMoveToFolder={c.workspaceId && canManage(c) ? () => setFolderMove(c) : undefined}
                         onDelete={canManage(c) ? () => setDeleteCanvas(c) : undefined}
                       />
                     </div>
@@ -536,6 +728,7 @@ export function Home() {
         </DashContent>
       </DashMain>
       {showConnect && <ConnectModal onClose={() => setShowConnect(false)} />}
+      {onboarding.survey}
       {importing && (
         <Modal size="lg" showClose onClose={() => setImporting(false)}>
           <SourcePicker sources={importSources()} onPick={(id) => void importInto(id)} />
@@ -614,6 +807,56 @@ export function Home() {
           }}
         />
       )}
+      {naming && currentWorkspace && (
+        <FolderNameModal
+          workspaceId={currentWorkspace.id}
+          parent={naming.parent}
+          folder={naming.folder}
+          onClose={() => setNaming(null)}
+          onSaved={(folder) => {
+            setNaming(null)
+            /* in the list before the view opens it: a folder the list does not know drops the view */
+            keepFolder(folder)
+            loadFolders(folder.workspaceId)
+            if (!naming.folder) setScope(`ws:${folder.workspaceId}/${folder.id}`)
+          }}
+        />
+      )}
+      {sharingFolder && currentWorkspace && (
+        <FolderShareModal
+          key={sharingFolder.id}
+          workspace={currentWorkspace}
+          folder={sharingFolder}
+          parent={sharingFolder.parentId ? path[0] : undefined}
+          onClose={() => setSharingFolder(null)}
+          onChanged={() => loadFolders(currentWorkspace.id)}
+        />
+      )}
+      {folderMove && folderMoveWorkspace && (
+        <MoveToFolderModal
+          canvas={folderMove}
+          workspace={folderMoveWorkspace}
+          onClose={() => setFolderMove(null)}
+          onMoved={(folder) => {
+            setFolderMove(null)
+            showToast(folder ? t('folders.movedTo', { name: folder.name }) : t('folders.movedToTop'))
+            reload()
+            loadFolders(folderMoveWorkspace.id)
+          }}
+        />
+      )}
+      <ConfirmDialog
+        open={!!deletingFolder}
+        onOpenChange={(open) => !open && setDeletingFolder(null)}
+        title={t('folders.deleteTitle', { name: deletingFolder?.name ?? '' })}
+        description={t('folders.deleteDescription')}
+        confirmLabel={t('folders.deleteConfirm')}
+        destructive
+        onConfirm={() => {
+          if (deletingFolder) void removeFolder(deletingFolder)
+          setDeletingFolder(null)
+        }}
+      />
       <ConfirmDialog
         open={!!deleteCanvas}
         onOpenChange={(open) => !open && setDeleteCanvas(null)}
@@ -622,18 +865,18 @@ export function Home() {
         confirmLabel={t('home.deleteConfirm')}
         destructive
         onConfirm={() => {
-          if (deleteCanvas) remove(deleteCanvas.id, reload)
+          if (deleteCanvas) remove(deleteCanvas.id, reload, () => showToast(t('home.deleteFailed')))
           setDeleteCanvas(null)
         }}
       />
       {toast && <Toast>{toast}</Toast>}
-      <IosAppPrompt />
-      <StarCard />
+      <IosAppPrompt held={onboarding.pending || !!onboarding.survey} />
+      <StarCard held={onboarding.pending || !!onboarding.survey} />
     </DashLayout>
   )
 }
 
-function remove(id: string, done: () => void) {
+function remove(id: string, done: () => void, failed: () => void) {
   api
     .deleteCanvas(id)
     .then(() => {
@@ -641,7 +884,10 @@ function remove(id: string, done: () => void) {
       /* a deleted canvas has no tab to come back to (desktop shell) */
       closeTab(id, location.pathname)
     })
-    .catch(console.error)
+    .catch((err: unknown) => {
+      console.error(err)
+      failed()
+    })
     .finally(done)
 }
 
@@ -716,6 +962,7 @@ function CanvasActions({
   onDuplicate,
   onRename,
   onMove,
+  onMoveToFolder,
   onDelete,
 }: {
   canvas: CanvasMeta
@@ -725,6 +972,8 @@ function CanvasActions({
   onDuplicate: () => void
   onRename: () => void
   onMove?: () => void
+  /** file it in a folder of its workspace */
+  onMoveToFolder?: () => void
   onDelete?: () => void
 }) {
   const t = useT()
@@ -758,6 +1007,11 @@ function CanvasActions({
         {onMove && (
           <DropdownMenuItem onSelect={onMove}>
             <BuildingIcon className="size-4" /> {canvas.workspaceId ? t('home.move') : t('home.moveToWorkspace')}
+          </DropdownMenuItem>
+        )}
+        {onMoveToFolder && (
+          <DropdownMenuItem onSelect={onMoveToFolder}>
+            <FolderIcon className="size-4" /> {t('folders.moveToFolder')}
           </DropdownMenuItem>
         )}
         {onDelete && (

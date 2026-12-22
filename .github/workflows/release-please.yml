@@ -58,7 +58,7 @@ jobs:
       version: ${{ steps.release.outputs.version }}
       html_url: ${{ steps.release.outputs.html_url }}
     steps:
-      - uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4.4.1
+      - uses: googleapis/release-please-action@551209b7dd10cb61b2fbcdce28aa097d1e689759 # v5.0.3
         id: release
         with:
           token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
@@ -101,6 +101,34 @@ jobs:
               --remove-label 'autorelease: pending' --add-label 'autorelease: tagged'
           done
 
+      # Only a merged Release Please iOS PR requests public review. The standard
+      # token creates the tag without triggering a second upload on push.
+      - name: Tag merged iOS releases and request App Review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo="$GITHUB_REPOSITORY"
+          gh pr list --repo "$repo" --base main --state merged --label 'autorelease: pending' \
+            --json number,title,headRefName,mergeCommit \
+            --jq '.[] | select(.headRefName == "release-please--branches--main--components--ios") |
+              select(.title | test("^chore\\(main\\): release ios [0-9]+\\.[0-9]+\\.[0-9]+$")) |
+              [.number, .mergeCommit.oid, (.title | split(" ") | last)] | @tsv' |
+          while read -r number sha version; do
+            tag="ios-v$version"
+            actual=$(gh api "repos/$repo/contents/ios/version.txt?ref=$sha" --jq '.content | @base64d')
+            test "$actual" = "$version"
+            if ! gh api "repos/$repo/git/ref/tags/$tag" --silent 2>/dev/null; then
+              gh api "repos/$repo/git/refs" -f ref="refs/tags/$tag" -f sha="$sha" --silent
+            fi
+            test "$(gh api "repos/$repo/git/ref/tags/$tag" --jq .object.sha)" = "$sha"
+            runs=$(gh run list --repo "$repo" --workflow ios-release.yml --branch "$tag" \
+              --event workflow_dispatch --json displayTitle --jq 'map(select(.displayTitle | startswith("App Review - "))) | length')
+            if [ "$runs" -eq 0 ]; then
+              gh workflow run ios-release.yml --repo "$repo" --ref "$tag" -f submit=true
+            fi
+            gh pr edit "$number" --repo "$repo" --remove-label 'autorelease: pending' --add-label 'autorelease: tagged'
+          done
+
   announce:
     needs: release-please
     # also when the relabel step failed: a re-run would not cut the release again, so it would never be announced
@@ -109,10 +137,10 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.release-please.outputs.tag_name }}
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .node-version
       - name: Announce the release in Discord

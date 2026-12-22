@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import type { LinearStep } from '../../shared/automations.ts'
-import { AutomationPullError } from '../extensions.ts'
+import { AutomationPullError } from '../automationPullError.ts'
 import { getConnection } from './connection.ts'
 import { agentToken, getInstallation } from './oauth.ts'
 import { linearQuery, LinearError } from './client.ts'
@@ -42,7 +42,7 @@ export async function createAutomationIssue(step: LinearStep, ownerId: string, c
       z.object({
         issueCreate: z.object({
           success: z.boolean(),
-          issue: z.object({ identifier: z.string(), url: z.string().url() }).nullable(),
+          issue: z.object({ identifier: z.string(), url: z.url() }).nullable(),
         }),
       }),
     )

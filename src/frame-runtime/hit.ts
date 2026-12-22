@@ -1,9 +1,11 @@
+import { candidate } from './textCandidate'
 import type { ElementMeasure } from '../lib/frameBridge'
-import { viewX } from './bleed'
+import { designRect, viewX } from './bleed'
 import { isLocked, styleTarget } from './dom'
-import { editing } from './edit'
-import { cssPath, designRect, elementGeometry, ownRotation, parentBounds, renderedBox, sizable } from './geometry'
+import { editing } from './textSelection'
+import { cssPath, elementGeometry, ownRotation, parentBounds, renderedBox, sizable } from './geometry'
 import type { Rect, Size } from './types'
+import { DOOP_ATTR } from '../../shared/doopAttrs'
 
 /* What is under a point, and what a click there picks. The parent can't see
    into this sandboxed document, so it asks: probe resolves the element at a
@@ -63,7 +65,7 @@ export function hitInfo(el: Element): HitInfo {
   const canSize = sizable(el)
   return {
     selector: cssPath(el),
-    elementId: el.getAttribute('data-doop-id') || undefined,
+    elementId: el.getAttribute(DOOP_ATTR.id) || undefined,
     tag: el.tagName.toLowerCase(),
     text: (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80),
     snippet,
@@ -83,7 +85,7 @@ function snapRects(el: Element): Rect[] {
   const rects = parent === document.body || parent === document.documentElement ? [] : [designRect(parent)]
   for (let i = 0; i < parent.children.length && rects.length < 80; i++) {
     const sibling = parent.children[i]!
-    if (sibling === el || sibling.hasAttribute('data-doop-defs')) continue
+    if (sibling === el || sibling.hasAttribute(DOOP_ATTR.defs)) continue
     if (getComputedStyle(sibling).visibility !== 'visible') continue
     const r = designRect(sibling)
     if (r.width > 0 && r.height > 0) rects.push(r)
@@ -120,8 +122,9 @@ export function drawingHit(x: number, y: number, standalone: unknown, selected: 
   // A press inside a group drags the group, as a click there picks it.
   const el = standalone
     ? document.body.firstElementChild
-    : top && groupLevel(top.closest('[data-doop-drawing]:not([data-doop-drawing="group"])') || top, selected, false)
-  if (!el || !el.matches('[data-doop-drawing]') || isLocked(el)) return null
+    : top &&
+      groupLevel(top.closest(`[${DOOP_ATTR.drawing}]:not([${DOOP_ATTR.drawing}="group"])`) || top, selected, false)
+  if (!el || !el.matches(`[${DOOP_ATTR.drawing}]`) || isLocked(el)) return null
   // A drawing inside a box (a group) moves as a layer: its box may lay it
   // out, and a drop reorders it there or places it where it lands.
   if (!standalone && el.parentElement !== document.body) return null
@@ -178,7 +181,7 @@ export function drawingHit(x: number, y: number, standalone: unknown, selected: 
    is one thing to point at: whatever is under the pointer, the hit is
    its root, until a double-click enters it the way a group is entered */
 function standaloneRoot(): Element | null {
-  if (editing || !document.body.hasAttribute('data-doop-canvas-element')) return null
+  if (editing || !document.body.hasAttribute(DOOP_ATTR.canvasElement)) return null
   return document.body.firstElementChild
 }
 
@@ -214,7 +217,7 @@ function elementAt(x: number, y: number, selected: Selected): Element | null {
 function groupLevel(el: Element, selected: Selected, deeper: boolean): Element {
   const chain = [el]
   for (let p = el.parentElement; p && p !== document.body; p = p.parentElement) {
-    if (p.matches('[data-doop-drawing="group"]') && !isLocked(p)) chain.unshift(p)
+    if (p.matches(`[${DOOP_ATTR.drawing}="group"]`) && !isLocked(p)) chain.unshift(p)
   }
   // a press sends the one picked layer as a string, several as a list
   const picked = (Array.isArray(selected) ? selected : typeof selected === 'string' ? [selected] : [])
@@ -237,7 +240,7 @@ export function probeTarget(
   deeper: boolean,
 ): Element | null {
   let el = elementAt(x, y, selected)
-  if (el) el = el.closest('[data-doop-drawing]:not([data-doop-drawing="group"])') || el
+  if (el) el = el.closest(`[${DOOP_ATTR.drawing}]:not([${DOOP_ATTR.drawing}="group"])`) || el
   return el && grouped ? groupLevel(el, selected, deeper) : el
 }
 
@@ -265,7 +268,7 @@ export function contextHit(x: number, y: number, selected: Selected): HitInfo | 
   if (!el || el === document.body || el === document.documentElement) return null
   const picked = pickedAt(selected, el) || pickedAround(selected, el)
   if (picked) return hitInfo(picked)
-  el = el.closest('[data-doop-locked]') || el.closest('[data-doop-drawing]') || el.closest('svg') || el
+  el = el.closest(`[${DOOP_ATTR.locked}]`) || el.closest(`[${DOOP_ATTR.drawing}]`) || el.closest('svg') || el
   return hitInfo(el)
 }
 
@@ -310,6 +313,14 @@ export function hoverProbe(x: number, y: number, selected: Selected): HoverHit |
     href: link ? link.getAttribute('href') : null,
     linkRect: link ? designRect(link) : null,
   }
+}
+
+/* the Text tool's hover: the text layer under the point (the one a text
+   edit there would open), or null where a press would draw a new text */
+export function textHoverProbe(x: number, y: number): HoverHit | null {
+  const el = candidate(document.elementFromPoint(viewX(x), viewX(y)))
+  if (!el || el === document.body || el === document.documentElement) return null
+  return { tag: el.tagName.toLowerCase(), selector: cssPath(el), rect: designRect(el), href: null, linkRect: null }
 }
 
 /* ⌥ measuring: where the picked elements are, the box around the primary

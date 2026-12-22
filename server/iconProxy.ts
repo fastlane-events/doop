@@ -1,6 +1,7 @@
 import type { Request, Response } from 'express'
 import { env } from './env.ts'
 import { hostedCopies, sendCopy } from './hostedCopies.ts'
+import { hostIconLinks } from '../shared/hostedIcons.ts'
 
 /**
  * Icons from search_icons, served from Doop: /icons/iconify/<prefix>/<name>.svg (the provider in the path, so another icon source
@@ -12,11 +13,11 @@ import { hostedCopies, sendCopy } from './hostedCopies.ts'
  * and kept in the bucket (server/hostedCopies.ts).
  */
 
-export const ICONIFY_ENDPOINT = 'https://api.iconify.design'
+const ICONIFY_ENDPOINT = 'https://api.iconify.design'
 const FETCH_TIMEOUT_MS = 10_000
 const MAX_ICON_BYTES = 256 * 1024
 const CACHE_LIMIT = 4000
-/** Iconify fetches at once, and how many more may wait: a burst of new colours cannot pile up work. */
+/** Iconify fetches at once, and how many more may wait: a burst of new colors cannot pile up work. */
 const MAX_ACTIVE = 16
 const MAX_WAITING = 64
 
@@ -51,6 +52,23 @@ export function upstreamFor(prefix: string, file: string, query: Record<string, 
   return `${ICONIFY_ENDPOINT}/${prefix}/${name}.svg${search}`
 }
 
+/**
+ * One Iconify API request (`/search?…`, `/<prefix>/<name>.svg?…`), asked of our own Iconify API
+ * (`ICONIFY_API_URL`, with `ICONIFY_API_KEY` as a Bearer token) or else Iconify's public one. The
+ * public API limits requests per IP, and every agent's search and every new icon leaves from this
+ * server's one address, so a busy instance drew 429s that agents saw as Doop's.
+ */
+export function iconifyFetch(
+  pathAndQuery: string,
+  timeoutMs: number,
+  init: Omit<RequestInit, 'signal'> = {},
+): Promise<globalThis.Response> {
+  const headers = new Headers(init.headers)
+  if (env.ICONIFY_API_URL && env.ICONIFY_API_KEY) headers.set('authorization', `Bearer ${env.ICONIFY_API_KEY}`)
+  const host = env.ICONIFY_API_URL ?? ICONIFY_ENDPOINT
+  return fetch(`${host}${pathAndQuery}`, { ...init, headers, signal: AbortSignal.timeout(timeoutMs) })
+}
+
 const icons = hostedCopies({
   provider: 'iconify',
   maxBytes: MAX_ICON_BYTES,
@@ -58,10 +76,15 @@ const icons = hostedCopies({
   maxActive: MAX_ACTIVE,
   maxWaiting: MAX_WAITING,
   timeoutMs: FETCH_TIMEOUT_MS,
+  /* the source URL names api.iconify.design (it is the bucket key), whichever API serves it */
+  fetch: (url, { signal: _whole, ...init }) => {
+    const { pathname, search } = new URL(url)
+    return iconifyFetch(pathname + search, FETCH_TIMEOUT_MS, init)
+  },
 })
 
 /** One icon's SVG, from memory, the bucket or Iconify; null when Iconify has no such icon. */
-export async function iconSvg(url: string): Promise<Buffer | null> {
+async function iconSvg(url: string): Promise<Buffer | null> {
   return (await icons.get(url))?.body ?? null
 }
 
@@ -81,20 +104,11 @@ export async function serveIcon(req: Request, res: Response) {
   await sendCopy(res, icons.get(upstream), 'public, max-age=604800')
 }
 
-/* the slash form and Iconify's colon form (`mdi:home.svg`); a query stays as written */
-const HOTLINK = /https:\/\/api\.iconify\.design\/([a-z0-9-]+)[/:]([a-z0-9-]+\.svg)/g
-
-/** A frame's Iconify hotlinks pointed at Doop's copies. Every frame write applies it
- *  (server/canvasFaces.ts), so viewers' browsers never burst api.iconify.design, which
- *  answers a burst with 429 and leaves icons blank until a reload; renderers apply it
- *  too, for frames written before. */
+/** A frame's Iconify hotlinks pointed at Doop's copies (shared/hostedIcons.ts). Every frame
+ *  write applies it (`iconOrigin` in shared/frameCommands.ts `CanvasSupplies`); renderers apply
+ *  it too, for frames written before. */
 export function withHostedIcons(html: string): string {
-  return html.includes('api.iconify.design')
-    ? html.replace(
-        HOTLINK,
-        (_link, prefix: string, file: string) => `${env.BETTER_AUTH_URL}/icons/iconify/${prefix}/${file}`,
-      )
-    : html
+  return hostIconLinks(html, env.BETTER_AUTH_URL)
 }
 
 /* a Doop icon link as frame HTML spells it, query included (an attribute's may be `&amp;`-encoded) */

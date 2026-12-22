@@ -19,6 +19,28 @@ enum CanvasSocketChecks {
         let event = try JSONDecoder().decode(CanvasEvent.self, from: data)
         precondition(event.canvas?.frames.first?.html == html)
 
+        let raw = Data(#"{"id":"f&1","canvasId":"c","name":"A","x":0,"y":0,"width":40,"height":50,"updatedAt":2,"rendered":1}"#.utf8)
+        var meta = try JSONDecoder().decode(DesignFrame.self, from: raw)
+        precondition(!meta.hasPreview)
+        precondition(FrameViewPage.path(canvas: "c", ids: [meta.id, "+"]).hasSuffix("frameId=f%261&frameId=%2B"))
+        func page(_ stamp: Int, _ rendered: Int) -> Data {
+            Data("""
+            {"version":1,"views":[{"frameId":"f&1","kind":"composed","updatedAt":\(stamp),"rendered":\(rendered),"html":""}]}
+            """.utf8)
+        }
+        let reordered = try? FrameViewPage.decode(page(2, 1), requested: ["other", meta.id])
+        precondition(reordered == nil)
+        for (stamp, rendered) in [(1, 1), (2, 0), (2, 1)] {
+            let view = try FrameViewPage.decode(page(stamp, rendered), requested: [meta.id, "other"])[0]
+            let accepted = meta.accept(view)
+            precondition(accepted == (stamp == 2 && rendered == 1))
+        }
+        precondition(meta.editableDocument && meta.html.isEmpty)
+        var board = event.canvas!
+        board.frames.append(meta)
+        _ = board.trimViews([meta.id, "f"], limit: 8)
+        precondition(!board.frames[0].hasPreview && board.frames[1].editableDocument)
+
         let lost = URLError(.networkConnectionLost)
         precondition(CanvasSocket.failure(for: lost, closeCode: 0).shouldRetry)
         precondition(CanvasSocket.failure(for: URLError(.notConnectedToInternet), closeCode: 0) == .interrupted)
@@ -26,6 +48,15 @@ enum CanvasSocketChecks {
         precondition(CanvasSocket.failure(for: lost, closeCode: 4403) == .accessDenied)
         precondition(CanvasSocket.failure(for: lost, closeCode: 4404) == .notFound)
         precondition(CanvasSocket.failure(for: lost, closeCode: 1009) == .messageTooLarge)
+        // A collaborator can replace an artboard with standalone artwork and back.
+        var frame = event.canvas!.frames[0]
+        frame.html = #"<body style="margin:0" data-doop-canvas-element="true"><img></body>"#
+        precondition(frame.isCanvasElement)
+        frame.html = #"<BODY DATA-DOOP-CANVAS-ELEMENT="true"><svg></svg></BODY>"#
+        precondition(frame.isCanvasElement)
+        frame.html = #"<body><div data-doop-canvas-element="true"></div></body>"#
+        precondition(!frame.isCanvasElement)
+
         let oversized = NSError(domain: NSPOSIXErrorDomain, code: Int(POSIXErrorCode.EMSGSIZE.rawValue))
         precondition(CanvasSocket.failure(for: oversized, closeCode: 0) == .messageTooLarge)
         let malformed = DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "fixture"))

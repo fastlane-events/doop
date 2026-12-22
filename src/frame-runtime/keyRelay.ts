@@ -1,4 +1,5 @@
-import { CANVAS_MOD_CHORDS } from '../lib/keys'
+import { IS_MAC } from '../lib/actions/chords'
+import { CANVAS_MOD_CHORDS, pressedKey } from '../lib/keys'
 import {
   apply,
   elementMatches,
@@ -8,13 +9,16 @@ import {
   readEditable,
   readNodeType,
   readTarget,
+  postToEditor,
   readType,
   runtimePort,
   sendToEditor,
   type KeyField,
 } from './channel'
-import { dropPendingTextSave, editing, editTimer, endEditFromFrame } from './edit'
+import { editing } from './textSelection'
+import { dropPendingTextSave, editTimer, endEditFromFrame } from './edit'
 import { protoOn } from './proto'
+import { setTimeout } from './timers'
 import { serialize } from './serialize'
 
 /* Focus stays in the frame after text editing ends, and the canvas page
@@ -34,6 +38,7 @@ type PressedKey = Record<KeyField, unknown> & {
   metaKey: boolean
   shiftKey: boolean
   altKey: boolean
+  repeat: boolean
 }
 
 function relayKey(ev: KeyboardEvent): void {
@@ -43,28 +48,43 @@ function relayKey(ev: KeyboardEvent): void {
   /* indexed, not for…of: the array iterator is the design's to patch */
   for (let f = 0; f < KEY_FIELDS.length; f++) read[KEY_FIELDS[f]!] = apply(keyGetters[KEY_FIELDS[f]!], ev, [])
   const k = read as PressedKey
-  /* ⌘1…⌘9 switch the desktop shell's tabs and ⌘, opens Settings
-     (desktop.ts), so they travel from text being edited and a field too:
-     nothing in here types with them. The prototype player hands its
-     screens no port, so a playing prototype keeps them (it is modal) */
-  const tabChord = (k.metaKey || k.ctrlKey) && !k.altKey && !k.shiftKey && /^(Digit[1-9]|Comma)$/.test(String(k.code))
+  /* ⌘1…⌘9 switch the desktop shell's tabs, ⌘, opens Settings and ⌘N makes
+     a canvas (desktop.ts), so they travel from text being edited and a field
+     too: nothing in here types with them. A playing prototype keeps them
+     (it is modal) */
+  const plainMod = (k.metaKey || k.ctrlKey) && !k.altKey && !k.shiftKey
+  /* the Latin key on any layout, as the page reads it (keys.ts) */
+  const letter = pressedKey({ key: String(k.key), code: String(k.code) })
+  if (protoOn && (letter !== 'f' || k.repeat || k.altKey || k.metaKey || k.ctrlKey || k.shiftKey)) return
+  /* ⌃N is "next line" in a Mac's text: there only ⌘ makes N the shell's */
+  const newCanvas = plainMod && letter === 'n' && (!IS_MAC || (k.metaKey && !k.ctrlKey))
+  const shellChord = newCanvas || (plainMod && /^(Digit[1-9]|Comma)$/.test(String(k.code)))
   /* the shell is about to leave this canvas: text typed in the last
      400ms goes first, down the key's own port so it arrives ahead of it */
-  if (tabChord && editing && editTimer && apply(readType, ev, []) === 'keydown') {
+  if (shellChord && editing && editTimer && apply(readType, ev, []) === 'keydown') {
     dropPendingTextSave()
     sendToEditor({ event: 'edited', html: serialize() })
   }
-  if (!tabChord) {
-    if (editing || protoOn) return
+  if (!shellChord) {
+    if (editing) return
     const t = apply(readTarget, ev, []) as EventTarget | null
     if (t && apply(readNodeType, t, []) === 1) {
       if (apply(elementMatches, t, ['input, textarea, select'])) return
       if (t instanceof HTMLElement && apply(readEditable, t, [])) return
     }
   }
-  const type = apply(readType, ev, []) as string
+  /* relayKey listens for these two alone */
+  const type = apply(readType, ev, []) as 'keydown' | 'keyup'
+  if (protoOn) {
+    /* Let key:f interactions and the design's own handlers take the key first. */
+    if (type === 'keydown') {
+      setTimeout(() => {
+        if (protoOn && runtimePort && !ev.defaultPrevented) sendToEditor({ event: 'prototype-fullscreen' })
+      }, 0)
+    }
+    return
+  }
   const mod = (k.metaKey || k.ctrlKey) && !k.altKey
-  const letter = String(k.key).toLowerCase()
   /* ⌘C / ⌘X stay this document's: the page cannot see text selected in
      here, and would take the chord for its own selection instead */
   if (mod && !k.shiftKey && (letter === 'c' || letter === 'x')) return
@@ -97,8 +117,15 @@ export function installKeyRelay(): void {
      key event itself, so relay it (present mode closes on it) */
   document.addEventListener('keydown', (ev) => {
     if (ev.key !== 'Escape') return
-    if (protoOn && ev.defaultPrevented) return // the design's own script took it
-    if (editing) endEditFromFrame()
-    else parent.postMessage({ type: 'doop:esc' }, '*')
+    if (editing) return endEditFromFrame()
+    if (!protoOn) return postToEditor({ type: 'doop:esc' })
+    /* a playing prototype gives the design's own scripts the key first, as
+       an in-frame dropdown closing on Escape: they register after this
+       listener, on document and window too, so the relay waits until the
+       whole dispatch is over. One that called preventDefault() keeps it;
+       the player then neither closes an overlay nor exits */
+    setTimeout(() => {
+      if (!ev.defaultPrevented) postToEditor({ type: 'doop:esc' })
+    }, 0)
   })
 }

@@ -1,5 +1,7 @@
-import { designRect } from './geometry'
+import { postToEditor } from './channel'
+import type { Rect } from './types'
 import { requestAnimationFrame } from './timers'
+import { DOOP_ATTR } from '../../shared/doopAttrs'
 
 /* A standalone element (a shape on the canvas, no frame around it) is the
    whole document, and an iframe paints nothing past its edge, so a stroke
@@ -18,6 +20,11 @@ export function viewX(x: number): number {
   return x + bleed
 }
 
+export function designRect(el: Element): Rect {
+  const r = el.getBoundingClientRect()
+  return { x: r.left - bleed, y: r.top - bleed, width: r.width, height: r.height }
+}
+
 export function frameWidth(): number {
   return innerWidth - 2 * bleed
 }
@@ -31,7 +38,7 @@ export function setBleed(px: number): void {
   if (!bleedSheet) return
   bleedSheet.replaceSync(
     bleed
-      ? 'html:root{overflow:hidden!important}html:root>body[data-doop-canvas-element]{position:fixed!important;' +
+      ? `html:root{overflow:hidden!important}html:root>body[${DOOP_ATTR.canvasElement}]{position:fixed!important;` +
           'inset:' +
           bleed +
           'px!important;width:auto!important;height:auto!important;margin:0!important}'
@@ -50,12 +57,12 @@ const BLEED_MAX = 1024
 
 function neededBleed(): number {
   const body = document.body
-  if (!body || !body.hasAttribute('data-doop-canvas-element')) return 0
+  if (!body || !body.hasAttribute(DOOP_ATTR.canvasElement)) return 0
   const width = frameWidth()
   const height = frameHeight()
   let need = 0
   for (const shape of body.querySelectorAll<SVGGraphicsElement>('path,rect,circle,ellipse,line,polyline,polygon')) {
-    if (shape.closest('defs,clipPath,mask,symbol,pattern,marker,[data-doop-defs]')) continue
+    if (shape.closest(`defs,clipPath,mask,symbol,pattern,marker,[${DOOP_ATTR.defs}]`)) continue
     const cs = getComputedStyle(shape)
     if (cs.stroke === 'none' || cs.display === 'none') continue
     /* a circle of the stroke's width, through the shape's transform: how
@@ -84,7 +91,7 @@ function checkBleed(): void {
     const want = neededBleed()
     if (want === bleedWanted) return
     bleedWanted = want
-    parent.postMessage({ type: 'doop:bleed-want', px: want }, '*')
+    postToEditor({ type: 'doop:bleed-want', px: want })
   })
 }
 

@@ -52,11 +52,10 @@ interface AnyPage {
 }
 
 interface PuppeteerLike {
-  launch(): Promise<{
+  launch(o?: Record<string, unknown>): Promise<{
     newPage(): Promise<
       AnyPage & {
         setViewport(v: unknown): Promise<void>
-        evaluateOnNewDocument(s: string): Promise<unknown>
         emulateMediaFeatures(f: unknown[]): Promise<void>
       }
     >
@@ -66,14 +65,15 @@ interface PuppeteerLike {
 
 async function openBrowser(): Promise<Browser> {
   const require = createRequire(join(process.cwd(), 'package.json'))
-  const shim = 'globalThis.__name = (target) => target'
+  /* root in a container has no sandbox for Chrome: CHROME_NO_SANDBOX, as the server reads it
+     (Playwright starts Chromium without one already) */
+  const puppeteerArgs = /^(1|true|yes|on)$/i.test(process.env.CHROME_NO_SANDBOX ?? '') ? ['--no-sandbox'] : []
   try {
     const { chromium } = require('playwright') as {
       chromium: {
         launch(): Promise<{
           newPage(o: Record<string, unknown>): Promise<
             AnyPage & {
-              addInitScript(s: string): Promise<void>
               emulateMedia(o: Record<string, unknown>): Promise<void>
             }
           >
@@ -85,7 +85,6 @@ async function openBrowser(): Promise<Browser> {
     return {
       async tab() {
         const page = await browser.newPage({ viewport: VIEWPORT })
-        await page.addInitScript(shim)
         return wrap(page, (dark) => page.emulateMedia({ colorScheme: dark ? 'dark' : 'light' }), 'networkidle')
       },
       close: () => browser.close(),
@@ -95,12 +94,11 @@ async function openBrowser(): Promise<Browser> {
   }
   try {
     const puppeteer = require('puppeteer') as PuppeteerLike
-    const browser = await puppeteer.launch()
+    const browser = await puppeteer.launch({ args: puppeteerArgs })
     return {
       async tab() {
         const page = await browser.newPage()
         await page.setViewport(VIEWPORT)
-        await page.evaluateOnNewDocument(shim)
         return wrap(
           page,
           (dark) => page.emulateMediaFeatures([{ name: 'prefers-color-scheme', value: dark ? 'dark' : 'light' }]),
@@ -118,12 +116,11 @@ async function openBrowser(): Promise<Browser> {
     }
     const executablePath = process.env.CHROME_PATH ?? INSTALLED_CHROMES.find((path) => existsSync(path))
     if (!executablePath) throw new Error('no Chrome')
-    const browser = await puppeteer.launch({ executablePath, headless: true })
+    const browser = await puppeteer.launch({ executablePath, headless: true, args: puppeteerArgs })
     return {
       async tab() {
         const page = await browser.newPage()
         await page.setViewport(VIEWPORT)
-        await page.evaluateOnNewDocument(shim)
         return wrap(
           page,
           (dark) => page.emulateMediaFeatures([{ name: 'prefers-color-scheme', value: dark ? 'dark' : 'light' }]),
@@ -154,7 +151,7 @@ function wrap(page: AnyPage, colorScheme: (dark: boolean) => Promise<void>, idle
     async open(url: string) {
       await page.goto(url, { waitUntil: idle, timeout: 45_000 })
     },
-    run: (command: StoryCommand) => page.evaluate(storybookPage, command),
+    run: (command: StoryCommand) => page.evaluate(storybookPage, { command, rootAttr: CAPTURE_ROOT_ATTR }),
     async screenshot() {
       const root = await page.$(`[${CAPTURE_ROOT_ATTR}]`)
       const box = await root?.boundingBox()
@@ -298,7 +295,7 @@ async function main() {
         captures.push(await acquireComponent(tab, base, component, { inline: true }))
         console.log(`  rendered ${component.name}`)
       } catch (error) {
-        console.warn(`  ${component.name}: ${error instanceof Error ? error.message : error}`)
+        console.warn(`  ${component.name}: ${error instanceof Error ? error.message : String(error)}`)
       } finally {
         await tab.close()
       }
